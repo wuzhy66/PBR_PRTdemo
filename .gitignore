@@ -1,0 +1,19 @@
+# ignores following folders
+bin/
+build/
+build-*/
+.vs/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+captures/
+test-set/*.jsonl
+src/getting_started/GIApplication/data.txt
+__pycache__/
+*.py[cod]
