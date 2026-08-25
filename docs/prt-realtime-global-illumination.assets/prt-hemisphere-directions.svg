@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="650" viewBox="0 0 1100 650" role="img" aria-labelledby="title desc">
+  <title id="title">Rendering equation 的入射半球与方向约定</title>
+  <desc id="desc">表面点 x 上方的法线半球 Omega plus。法线 n、入射方向 omega i 和出射方向 omega o 都从 x 指向外部；incident radiance 的传播方向与 omega i 相反。</desc>
+
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f8fafc"/>
+      <stop offset="1" stop-color="#eef2f7"/>
+    </linearGradient>
+    <radialGradient id="hemisphere" cx="50%" cy="68%" r="68%">
+      <stop offset="0" stop-color="#dbeafe" stop-opacity="0.18"/>
+      <stop offset="0.72" stop-color="#bfdbfe" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#93c5fd" stop-opacity="0.42"/>
+    </radialGradient>
+    <linearGradient id="surface" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e2e8f0"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#0f172a" flood-opacity="0.12"/>
+    </filter>
+    <marker id="arrow-blue" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0284c7"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#ea580c"/>
+    </marker>
+    <marker id="arrow-indigo" markerWidth="10" markerHeight="10" refX="8.5" refY="5" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#4f46e5"/>
+    </marker>
+    <marker id="arrow-propagation" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto" markerUnits="strokeWidth">
+      <path d="M 0 0 L 8 4 L 0 8 z" fill="#0369a1"/>
+    </marker>
+    <style>
+      .label { font-family: Inter, "Segoe UI", "Noto Sans SC", sans-serif; fill: #172033; }
+      .math { font-family: "Cambria Math", "STIX Two Math", Georgia, serif; font-style: italic; fill: #0f172a; }
+      .small { font-size: 18px; }
+      .medium { font-size: 22px; }
+      .grid { fill: none; stroke: #64748b; stroke-width: 1.5; opacity: 0.30; }
+    </style>
+  </defs>
+
+  <rect x="18" y="18" width="1064" height="614" rx="24" fill="url(#background)" stroke="#cbd5e1" stroke-width="2" filter="url(#shadow)"/>
+
+  <!-- Surface tangent plane -->
+  <path d="M 155 455 L 550 365 L 945 455 L 550 565 Z" fill="url(#surface)" stroke="#94a3b8" stroke-width="2"/>
+  <path d="M 253 478 L 648 388 M 351 505 L 746 410 M 449 532 L 844 433" class="grid"/>
+  <path d="M 451 388 L 846 478 M 352 410 L 747 505 M 254 433 L 649 532" class="grid"/>
+
+  <!-- Upper hemisphere Omega+(x) -->
+  <path d="M 210 440 C 228 222 367 84 550 84 C 733 84 872 222 890 440 A 340 76 0 0 1 210 440 Z"
+        fill="url(#hemisphere)" stroke="#2563eb" stroke-width="3"/>
+  <path d="M 210 440 A 340 76 0 0 0 890 440" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-dasharray="8 8" opacity="0.58"/>
+  <path d="M 321 440 C 333 244 423 112 550 84 C 677 112 767 244 779 440" class="grid"/>
+  <path d="M 430 440 C 438 253 486 116 550 84 C 614 116 662 253 670 440" class="grid"/>
+  <path d="M 258 314 C 405 364 695 364 842 314" class="grid" stroke-dasharray="7 7"/>
+  <path d="M 310 205 C 425 245 675 245 790 205" class="grid" stroke-dasharray="7 7"/>
+
+  <!-- Directions are all defined outward from x -->
+  <line x1="550" y1="430" x2="335" y2="184" stroke="#0284c7" stroke-width="7" stroke-linecap="round" marker-end="url(#arrow-blue)"/>
+  <line x1="550" y1="430" x2="790" y2="212" stroke="#ea580c" stroke-width="7" stroke-linecap="round" marker-end="url(#arrow-orange)"/>
+  <line x1="550" y1="430" x2="550" y2="125" stroke="#4f46e5" stroke-width="6" stroke-linecap="round" marker-end="url(#arrow-indigo)"/>
+
+  <!-- Actual propagation of incident radiance is opposite to omega_i -->
+  <line x1="313" y1="205" x2="407" y2="312" stroke="#0369a1" stroke-width="3" stroke-dasharray="7 7" marker-end="url(#arrow-propagation)"/>
+
+  <!-- Polar angles -->
+  <path d="M 550 331 A 99 99 0 0 0 485 355" fill="none" stroke="#0284c7" stroke-width="3"/>
+  <path d="M 550 318 A 112 112 0 0 1 633 355" fill="none" stroke="#ea580c" stroke-width="3"/>
+
+  <!-- Point x -->
+  <circle cx="550" cy="430" r="13" fill="#0f172a" stroke="#ffffff" stroke-width="5"/>
+
+  <!-- Labels -->
+  <g class="label">
+    <text x="550" y="62" text-anchor="middle" class="medium" font-weight="700">入射半球 Ω⁺(x)</text>
+    <text x="565" y="145" class="math" font-size="30">n</text>
+
+    <rect x="162" y="112" width="196" height="67" rx="12" fill="#ffffff" fill-opacity="0.92" stroke="#7dd3fc"/>
+    <text x="180" y="140" class="math" font-size="30">ωᵢ</text>
+    <text x="224" y="140" class="small" font-weight="650">incident direction</text>
+    <text x="180" y="164" class="small" fill="#0369a1">从 x 指向光源</text>
+
+    <rect x="794" y="142" width="188" height="67" rx="12" fill="#ffffff" fill-opacity="0.92" stroke="#fdba74"/>
+    <text x="812" y="170" class="math" font-size="30">ωₒ</text>
+    <text x="856" y="170" class="small" font-weight="650">outgoing</text>
+    <text x="812" y="194" class="small" fill="#c2410c">从 x 指向 camera</text>
+
+    <text x="456" y="342" class="math" font-size="24" fill="#0369a1">θᵢ</text>
+    <text x="628" y="342" class="math" font-size="24" fill="#c2410c">θₒ</text>
+    <text x="568" y="459" class="math" font-size="31">x</text>
+    <text x="829" y="533" class="small" fill="#475569">surface tangent plane</text>
+
+    <rect x="102" y="564" width="703" height="45" rx="10" fill="#e0f2fe" stroke="#7dd3fc"/>
+    <line x1="122" y1="586" x2="170" y2="586" stroke="#0369a1" stroke-width="3" stroke-dasharray="7 7" marker-end="url(#arrow-propagation)"/>
+    <text x="187" y="592" class="small" fill="#0c4a6e">incident radiance 实际沿 −ωᵢ 传播到 x；积分方向 ωᵢ 仍按从 x 向外定义</text>
+  </g>
+</svg>

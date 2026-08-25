@@ -11,6 +11,8 @@ Scene、Ray/Surfel、Irradiance convolution、SH projection、3D texture 与 rec
 
 自动化运行的 scene、material、camera、viewport、light、SSAA 与 output semantics 固定在 [`realtime-render-contract.json`](realtime-render-contract.json)。修改 renderer 时必须保持该 contract；完整兼容要求见 [`AGENTS.md`](AGENTS.md)。
 
+PRT 的 one-bounce transport、Probe/Surfel 数据流、SH projection/reconstruction 与已知局限见 [`docs/prt-realtime-global-illumination.md`](docs/prt-realtime-global-illumination.md)。
+
 ## 环境要求
 
 - Windows 10/11 或 x86-64 Linux；Linux CI/headless 路径已在 Ubuntu 24.04 验证。
