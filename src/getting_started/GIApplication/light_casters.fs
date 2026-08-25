@@ -50,6 +50,7 @@ void UnpackCoefficientBlock(int offset, vec4 red, vec4 green, vec4 blue)
 
 uniform samplerCube depthMap;
 uniform float far_plane;
+uniform float shadowMapResolution;
 
 uniform bool useShadow;
 uniform bool show_directLight;
@@ -59,24 +60,21 @@ uniform vec3 probeGridMin;
 uniform vec3 probeGridMax;
 uniform vec3 probeGridSize;
 
-float ShadowCalculation(vec3 fragPos)
+float ShadowCalculation(vec3 fragPos, vec3 normal)
 {
-    vec3 lightPos = light.position;
-    // get vector between fragment position and light position
-    vec3 fragToLight = fragPos - lightPos;
-    // ise the fragment to light vector to sample from the depth map    
-    float closestDepth = texture(depthMap, fragToLight).r;
-    // it is currently in linear range between [0,1], let's re-transform it back to original depth value
-    closestDepth *= far_plane;
-    // now get current linear depth as the length between the fragment and light position
+    vec3 fragToLight = fragPos - light.position;
     float currentDepth = length(fragToLight);
-    // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
-    // display closestDepth as debug (to visualize depth cubemap)
-    // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
-    
-    return shadow;
+    if (currentDepth <= 1.0e-6)
+        return 0.0;
+
+    float closestDepth = texture(depthMap, fragToLight).r * far_plane;
+    vec3 lightDirection = -fragToLight / currentDepth;
+    float slope = sqrt(max(0.0, 1.0 - pow(max(dot(normal, lightDirection), 0.0), 2.0)));
+    // Cubemap texel 的 angular footprint 随 distance 变成 world-space footprint；
+    // bias 仅覆盖 depth quantization/raster mismatch，并随 grazing slope 增长。
+    float texelFootprint = currentDepth * (0.5 * PI / shadowMapResolution);
+    float bias = max(2.0e-4, texelFootprint * (0.35 + 0.65 * slope));
+    return currentDepth - bias > closestDepth ? 1.0 : 0.0;
 }
 
 float CalculateSphericalHarmonic(int l, int m, float x, float y, float z)
@@ -140,26 +138,15 @@ float DistributionGGX(vec3 N, vec3 H, float roughness)
     return nom / denom;
 }
 // ----------------------------------------------------------------------------
-float GeometrySchlickGGX(float NdotV, float roughness)
+float GeometrySmithGGXCorrelated(float NdotV, float NdotL, float roughness)
 {
-
-    float r = (roughness + 1.0);
-    float k = (r*r) / 8.0;
-
-    float nom   = NdotV;
-    float denom = NdotV * (1.0 - k) + k;
-
-    return nom / denom;
-}
-// ----------------------------------------------------------------------------
-float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
-{
-    float NdotV = max(dot(N, V), 0.0);
-    float NdotL = max(dot(N, L), 0.0);
-    float ggx2 = GeometrySchlickGGX(NdotV, roughness);
-    float ggx1 = GeometrySchlickGGX(NdotL, roughness);
-
-    return ggx1 * ggx2;
+    float alpha = roughness * roughness;
+    float alpha2 = alpha * alpha;
+    float lambdaV = NdotL * sqrt(max(0.0,
+        NdotV * NdotV * (1.0 - alpha2) + alpha2));
+    float lambdaL = NdotV * sqrt(max(0.0,
+        NdotL * NdotL * (1.0 - alpha2) + alpha2));
+    return 0.5 / max(lambdaV + lambdaL, 1.0e-6);
 }
 // ----------------------------------------------------------------------------
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
@@ -189,7 +176,7 @@ void main()
             vec3 V = normalize(viewPos - FragPos);
             vec3 L = normalize(light.position - FragPos);
             float distance = length(light.position - FragPos);
-            float shadow = useShadow ? ShadowCalculation(FragPos) : 0.0;
+            float shadow = useShadow ? ShadowCalculation(FragPos, N) : 0.0;
 
             if(rendererMode == 0)
             {
@@ -207,25 +194,33 @@ void main()
             }
             else
             {
-                vec3 H = normalize(V + L);
-                vec3 F0 = mix(vec3(dielectricF0FromIor(material.ior)), material.albedo, material.metallic);
-                vec3 radiance = light.color / (distance * distance);
-                float NDF = DistributionGGX(N, H, material.roughness);
-                float G = GeometrySmith(N, V, L, material.roughness);
-                vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-                vec3 numerator = NDF * G * F;
-                float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.001;
-                vec3 specular = numerator / denominator;
-                vec3 kD = (vec3(1.0) - F) * (1.0 - material.metallic);
+                float NdotV = max(dot(N, V), 0.0);
                 float NdotL = max(dot(N, L), 0.0);
-                directResult += (1.0 - shadow) * (kD * material.albedo / PI + specular) * radiance * NdotL;
+                vec3 halfVector = V + L;
+                if (NdotV > 0.0 && NdotL > 0.0 && dot(halfVector, halfVector) > 1.0e-12)
+                {
+                    vec3 H = normalize(halfVector);
+                    vec3 F0 = mix(vec3(dielectricF0FromIor(material.ior)), material.albedo, material.metallic);
+                    vec3 radiance = light.color / max(distance * distance, 1.0e-12);
+                    float NDF = DistributionGGX(N, H, material.roughness);
+                    float visibility = GeometrySmithGGXCorrelated(NdotV, NdotL, material.roughness);
+                    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+                    vec3 specular = NDF * visibility * F;
+                    vec3 kD = (vec3(1.0) - F) * (1.0 - material.metallic);
+                    directResult += (1.0 - shadow) * (kD * material.albedo / PI + specular) * radiance * NdotL;
+                }
             }
         }
         
     if(show_indirectLight)
     {
+        vec3 surfaceNormal = normalize(Normal);
+        vec3 probeSpacing = (probeGridMax - probeGridMin) / (probeGridSize - vec3(1.0));
+        // Receiver query 沿可见半空间移动一小部分 grid spacing，降低 wall/cube 背侧 Probe
+        // 对当前 surface 的 trilinear weight；这是 geometry-aware reconstruction，不改变 GI gain。
+        vec3 reconstructionPosition = FragPos + surfaceNormal * probeSpacing * 0.15;
         vec3 normalizedGridPosition = clamp(
-            (FragPos - probeGridMin) / (probeGridMax - probeGridMin),
+            (reconstructionPosition - probeGridMin) / (probeGridMax - probeGridMin),
             vec3(0.0), vec3(1.0));
         vec3 probeGridIndex = normalizedGridPosition * (probeGridSize - vec3(1.0));
         // OpenGL normalized texture coordinates 指向 texel center，而不是 texture 边界。

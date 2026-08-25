@@ -72,12 +72,20 @@ int main()
     require(record.find("\"position\":[0.0000000") < record.find("\"position\":[1.0000000"),
         "记录应按 render state 排序，而不是保存采集顺序");
 
+    require(PrtRealtimeCapture::displayChannelToByte(0.0f) == 0,
+        "zero linear HDR 应编码为 sRGB byte 0");
+    require(PrtRealtimeCapture::displayChannelToByte(1.0f) == 188,
+        "linear HDR 1 经 Reinhard=0.5 与 exact sRGB 后应 round 为 188");
+    require(PrtRealtimeCapture::displayChannelToByte(-1.0f) == 0,
+        "negative numerical noise 应在 display transform 前 clamp 到 0");
+
     const std::string outputRoot = "prt-realtime-capture-output";
     const std::string existingCase = PrtRealtimeCapture::joinPath(
         PrtRealtimeCapture::joinPath(outputRoot, "cases"), "case-existing");
     require(PrtRealtimeCapture::createDirectories(existingCase), "应能创建 existing case fixture");
     const std::vector<float> onePixel(3u, 0.0f);
-    require(!PrtRealtimeCapture::captureFrame(outputRoot, "case-existing", state, 1, 1, onePixel),
+    require(!PrtRealtimeCapture::captureFrame(outputRoot, "case-existing", state, 1, 1,
+        onePixel, onePixel),
         "existing case directory 必须在 GPU readback 前被拒绝");
 
     input.close();

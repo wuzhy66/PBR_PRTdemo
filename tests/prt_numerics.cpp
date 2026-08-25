@@ -89,16 +89,67 @@ void testSH3ProjectionKeepsQuadraticBand()
 {
     Probe probe(glm::vec3(0.0f));
     setFibonacciRays(probe, 512);
-    probe.irradiances.clear();
-    for (const Ray& ray : probe.rays)
+    probe.surfels.clear();
+    probe.surfelRayIndices.clear();
+    for (size_t index = 0; index < probe.rays.size(); ++index)
     {
-        const float quadraticSignal = ray.direction.z * ray.direction.z;
-        probe.irradiances.push_back(glm::vec3(quadraticSignal));
+        const float quadraticSignal = probe.rays[index].direction.z * probe.rays[index].direction.z;
+        probe.surfels.push_back(makeSurfel(glm::vec3(quadraticSignal)));
+        probe.surfelRayIndices.push_back(index);
     }
 
     glm::vec3* coefficients = ProjectIrradianceFunctionSH(probe, 3);
     check(std::fabs(coefficients[6].r) > 0.1f,
         "SH3 应保留 l=2,m=0 coefficient，而不是退化为 SH2");
+    delete[] coefficients;
+}
+
+
+void testDeterministicFibonacciSampling()
+{
+    Probe first(glm::vec3(1.0f, 2.0f, 3.0f));
+    Probe second(glm::vec3(-4.0f, 5.0f, -6.0f));
+    first.GenerateSampleRays(256);
+    second.GenerateSampleRays(256);
+
+    check(first.rays.size() == 256 && second.rays.size() == 256,
+        "default-quality Fibonacci sampling 应生成请求的 Ray 数量");
+    glm::vec3 meanDirection(0.0f);
+    float maxDirectionDifference = 0.0f;
+    for (size_t index = 0; index < first.rays.size(); ++index)
+    {
+        meanDirection += first.rays[index].direction;
+        maxDirectionDifference = std::max(maxDirectionDifference,
+            glm::length(first.rays[index].direction - second.rays[index].direction));
+    }
+    meanDirection /= static_cast<float>(first.rays.size());
+    check(glm::length(meanDirection) < 1.0e-3f,
+        "Fibonacci sphere 的一阶 direction moment 应接近零");
+    check(maxDirectionDifference < 1.0e-7f,
+        "Probe position 不应改变 deterministic direction set");
+}
+
+void testAnalyticIrradianceSHConvolution()
+{
+    Probe probe(glm::vec3(0.0f));
+    setFibonacciRays(probe, 2048);
+    probe.surfels.clear();
+    probe.surfelRayIndices.clear();
+    for (size_t index = 0; index < probe.rays.size(); ++index)
+    {
+        probe.surfels.push_back(makeSurfel(glm::vec3(1.0f)));
+        probe.surfelRayIndices.push_back(index);
+    }
+
+    glm::vec3* coefficients = ProjectIrradianceFunctionSH(probe, 3);
+    const float expectedConstantCoefficient = 2.0f * PI * sqrt(PI);
+    check(std::fabs(coefficients[0].r - expectedConstantCoefficient) < 0.01f,
+        "constant radiance 的 irradiance SH l=0 coefficient 应等于 2*PI*sqrt(PI)");
+    float higherBandMagnitude = 0.0f;
+    for (int index = 1; index < 9; ++index)
+        higherBandMagnitude = std::max(higherBandMagnitude, std::fabs(coefficients[index].r));
+    check(higherBandMagnitude < 0.02f,
+        "constant radiance 的 higher SH bands 应接近零");
     delete[] coefficients;
 }
 
@@ -205,6 +256,8 @@ int main()
     testConstantRadianceConvolution();
     testConvolutionMixesDirections();
     testSH3ProjectionKeepsQuadraticBand();
+    testDeterministicFibonacciSampling();
+    testAnalyticIrradianceSHConvolution();
     testDielectricF0UsesIor();
     testCompactedSurfelKeepsRayMapping();
     testOccludedPointLightHasNoEnergyLeak();

@@ -17,3 +17,4 @@ test-set/*.jsonl
 src/getting_started/GIApplication/data.txt
 __pycache__/
 *.py[cod]
+.claude/worktrees/

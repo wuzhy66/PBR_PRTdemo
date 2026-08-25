@@ -6,6 +6,8 @@
 #include <glm/glm.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -49,6 +51,20 @@ inline bool directoryExists(const std::string& path)
 #else
     struct stat info;
     return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
+inline bool removeFile(const std::string& path)
+{
+    return std::remove(path.c_str()) == 0;
+}
+
+inline bool removeDirectory(const std::string& path)
+{
+#ifdef _WIN32
+    return RemoveDirectoryA(path.c_str()) != 0;
+#else
+    return rmdir(path.c_str()) == 0;
 #endif
 }
 
@@ -198,6 +214,30 @@ inline void appendChunk(std::vector<unsigned char>& png, const char type[4],
     appendBigEndian(png, crc32(&png[crcStart], png.size() - crcStart));
 }
 
+inline float linearToSrgbChannel(float linear)
+{
+    linear = std::max(linear, 0.0f);
+    return linear <= 0.0031308f
+        ? 12.92f * linear
+        : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f;
+}
+
+inline unsigned char displayChannelToByte(float linearHdr)
+{
+    const float nonNegative = std::max(linearHdr, 0.0f);
+    const float reinhard = nonNegative / (nonNegative + 1.0f);
+    const float srgb = glm::clamp(linearToSrgbChannel(reinhard), 0.0f, 1.0f);
+    return static_cast<unsigned char>(std::floor(srgb * 255.0f + 0.5f));
+}
+
+inline std::vector<unsigned char> encodeDisplayRgb(const std::vector<float>& linearRgb)
+{
+    std::vector<unsigned char> encoded(linearRgb.size());
+    for (std::size_t index = 0; index < linearRgb.size(); ++index)
+        encoded[index] = displayChannelToByte(linearRgb[index]);
+    return encoded;
+}
+
 inline bool writeRgbPng(const std::string& path, const std::vector<unsigned char>& rgb,
     int width, int height)
 {
@@ -274,10 +314,13 @@ inline bool writeRgbPfm(const std::string& path, const std::vector<float>& rgb,
 
 // 自动化运行时按需导出 realtime buffers；不会修改 render-state test set。
 inline bool captureFrame(const std::string& outputRoot, const std::string& caseId,
-    const State& state, int width, int height, const std::vector<float>& indirectLinear)
+    const State& state, int width, int height, const std::vector<float>& combinedLinear,
+    const std::vector<float>& indirectLinear)
 {
+    const std::size_t expectedValueCount = static_cast<std::size_t>(width) * height * 3u;
     if (outputRoot.empty() || caseId.empty()
-        || indirectLinear.size() != static_cast<std::size_t>(width) * height * 3u)
+        || combinedLinear.size() != expectedValueCount
+        || indirectLinear.size() != expectedValueCount)
     {
         return false;
     }
@@ -286,24 +329,37 @@ inline bool captureFrame(const std::string& outputRoot, const std::string& caseI
     if (directoryExists(caseDirectory) || !createDirectories(caseDirectory))
         return false;
 
-    std::vector<unsigned char> pixels(static_cast<std::size_t>(width) * height * 3u);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadBuffer(GL_BACK);
-    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, &pixels[0]);
-    if (!writeRgbPng(joinPath(caseDirectory, "realtime.png"), pixels, width, height)
-        || !writeRgbPfm(joinPath(caseDirectory, "indirect-linear.pfm"),
-            indirectLinear, width, height))
+    const std::string realtimePath = joinPath(caseDirectory, "realtime.png");
+    const std::string indirectPath = joinPath(caseDirectory, "indirect-linear.pfm");
+    const std::string statePath = joinPath(caseDirectory, "state.json");
+    const auto cleanupFailedCapture = [&]() {
+        removeFile(realtimePath);
+        removeFile(indirectPath);
+        removeFile(statePath);
+        removeDirectory(caseDirectory);
+    };
+
+    const std::vector<unsigned char> pixels = encodeDisplayRgb(combinedLinear);
+    if (!writeRgbPng(realtimePath, pixels, width, height)
+        || !writeRgbPfm(indirectPath, indirectLinear, width, height))
     {
+        cleanupFailedCapture();
         return false;
     }
 
-    std::ofstream metadata(joinPath(caseDirectory, "state.json").c_str(), std::ios::binary);
+    std::ofstream metadata(statePath.c_str(), std::ios::binary);
     metadata << stateRecord(state, caseId) << '\n';
     metadata.flush();
     const bool succeeded = metadata.good();
     metadata.close();
-    return succeeded && !metadata.fail();
+    if (!succeeded || metadata.fail())
+    {
+        cleanupFailedCapture();
+        return false;
+    }
+    return true;
 }
+
 }
 
 #endif

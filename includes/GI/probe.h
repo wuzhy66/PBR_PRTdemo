@@ -4,7 +4,6 @@
 #include <iostream>
 #include <algorithm>
 #include <cmath>
-#include <ctime>
 using namespace std;
 const float PI = 3.1415926535f;
 extern bool probe_useShadow;
@@ -31,26 +30,15 @@ float DistributionGGX(glm::vec3 N, glm::vec3 H, float roughness)
 	return nom / denom;
 }
 // ----------------------------------------------------------------------------
-float GeometrySchlickGGX(float NdotV, float roughness)
+float GeometrySmithGGXCorrelated(float NdotV, float NdotL, float roughness)
 {
-
-	float r = (roughness + 1.0f);
-	float k = (r * r) / 8.0f;
-
-	float nom = NdotV;
-	float denom = NdotV * (1.0f - k) + k;
-
-	return nom / denom;
-}
-// ----------------------------------------------------------------------------
-float GeometrySmith(glm::vec3 N, glm::vec3 V, glm::vec3 L, float roughness)
-{
-	float NdotV = max(glm::dot(N, V), 0.0f);
-	float NdotL = max(glm::dot(N, L), 0.0f);
-	float ggx2 = GeometrySchlickGGX(NdotV, roughness);
-	float ggx1 = GeometrySchlickGGX(NdotL, roughness);
-
-	return ggx1 * ggx2;
+	const float alpha = roughness * roughness;
+	const float alpha2 = alpha * alpha;
+	const float lambdaV = NdotL * sqrt(max(0.0f,
+		NdotV * NdotV * (1.0f - alpha2) + alpha2));
+	const float lambdaL = NdotV * sqrt(max(0.0f,
+		NdotL * NdotL * (1.0f - alpha2) + alpha2));
+	return 0.5f / max(lambdaV + lambdaL, 1.0e-6f);
 }
 // ----------------------------------------------------------------------------
 glm::vec3 fresnelSchlick(float cosTheta, glm::vec3 F0)
@@ -204,18 +192,20 @@ glm::vec3 getFragColor(glm::vec3& FragPos,glm::vec3& viewPos, glm::vec3& Normal,
 	}
 	else
 	{
-		const glm::vec3 H = glm::normalize(V + L);
+		const float NdotV = max(glm::dot(N, V), 0.0f);
+		const float NdotL = max(glm::dot(N, L), 0.0f);
+		const glm::vec3 halfVector = V + L;
+		if (NdotV <= 0.0f || NdotL <= 0.0f || glm::dot(halfVector, halfVector) <= 1.0e-12f)
+			return glm::vec3(0.0f);
+		const glm::vec3 H = glm::normalize(halfVector);
 		glm::vec3 F0(dielectricF0FromIor(material.ior));
 		F0 = glm::mix(F0, material.albedo, material.metallic);
 		const glm::vec3 radiance = light.color / (lightDistance * lightDistance);
 		const float NDF = DistributionGGX(N, H, material.roughness);
-		const float G = GeometrySmith(N, V, L, material.roughness);
+		const float visibility = GeometrySmithGGXCorrelated(NdotV, NdotL, material.roughness);
 		const glm::vec3 F = fresnelSchlick(max(glm::dot(H, V), 0.0f), F0);
-		const glm::vec3 numerator = NDF * G * F;
-		const float denominator = 4.0f * max(glm::dot(N, V), 0.0f) * max(glm::dot(N, L), 0.0f) + 0.001f;
-		const glm::vec3 specular = numerator / denominator;
-		glm::vec3 kD = (glm::vec3(1.0f) - F) * (1.0f - material.metallic);
-		const float NdotL = max(glm::dot(N, L), 0.0f);
+		const glm::vec3 specular = NDF * visibility * F;
+		const glm::vec3 kD = (glm::vec3(1.0f) - F) * (1.0f - material.metallic);
 		result = (kD * material.albedo / PI + specular) * radiance * NdotL;
 	}
 
@@ -285,40 +275,30 @@ public:
 	{
 		GenerateSampleRays();
 		GenerateSurfels(trianglePlanes,light);
-		CalculateIrradiance();
 	}
 
-	float Random()
-	{
-		float random = (float)(rand() % 1000) / 1000.0f;
-		return(random);
-	}
-	void GenerateSampleRays(int N=10)
+	void GenerateSampleRays(int sampleCount = 256)
 	{
 		rays.clear();
-		const char* visualTest = std::getenv("PRT_VISUAL_TEST");
-		const unsigned int seed = visualTest != nullptr && visualTest[0] == '1'
-			? 1337u
-			: static_cast<unsigned int>(time(NULL));
-		srand(seed);
-		for (int i = 0; i < N; i++)
+		if (sampleCount <= 0)
+			return;
+
+		// Spherical Fibonacci sequence 是 deterministic low-discrepancy sphere sampling。
+		// 所有 Probe 共用相同 direction set，空间 interpolation 不会混入 Probe 间随机噪声。
+		const float goldenAngle = PI * (3.0f - sqrt(5.0f));
+		rays.reserve(static_cast<size_t>(sampleCount));
+		for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex)
 		{
-			for (int j = 0; j < N; j++)
-			{
-				float a = (((float)i) + Random()) / (float)N;
-				float b = (((float)j) + Random()) / (float)N;
-				float theta = 2 * acos(sqrt(1 - a));
-				float phi = 2 * PI * b;
-				float x = sin(theta) * cos(phi);
-				float y = sin(theta) * sin(phi);
-				float z = cos(theta);
-				glm::vec3 dir = glm::vec3(x, y, z);
-				Ray ray(position, dir, theta, phi);
-				rays.push_back(ray);
-			}
+			const float z = 1.0f - 2.0f
+				* (static_cast<float>(sampleIndex) + 0.5f) / static_cast<float>(sampleCount);
+			const float radius = sqrt(max(0.0f, 1.0f - z * z));
+			const float phi = goldenAngle * static_cast<float>(sampleIndex);
+			const glm::vec3 direction(radius * cos(phi), radius * sin(phi), z);
+			const float theta = acos(glm::clamp(z, -1.0f, 1.0f));
+			rays.push_back(Ray(position, direction, theta, phi));
 		}
 	};
-	
+
 	////生成均匀分布的方向
 	//std::vector<glm::vec3> genAverDir(int number=100) {
 	//	//srand(time(NULL));
@@ -371,26 +351,25 @@ public:
 		for (size_t rayIndex = 0; rayIndex < rays.size(); ++rayIndex)
 		{
 			Ray& ray = rays[rayIndex];
-			Surfel surfel;
-			float t=-0.0001f;
+			float nearestDistance = -1.0f;
+			glm::vec3 nearestPosition(0.0f);
+			TrianglePlane* nearestTriangle = nullptr;
 			for (TrianglePlane& trianglePlane : trianglePlanes)
 			{
 				glm::vec3 intersection;
-				float t_tmp;
-				int interType = ray.linearIntersectTriangle(trianglePlane, intersection, t_tmp);
-				if (interType == 0)
+				float distance;
+				if (ray.linearIntersectTriangle(trianglePlane, intersection, distance) == 0
+					&& (nearestDistance < 0.0f || distance < nearestDistance))
 				{
-					Surfel surfel_tmp(intersection, position, trianglePlane, light, trianglePlanes);
-					if (t < 0.0f) { t = t_tmp; surfel = surfel_tmp; }
-					else
-					{
-						if (t_tmp < t) { t = t_tmp; surfel = surfel_tmp; }
-					}
+					nearestDistance = distance;
+					nearestPosition = intersection;
+					nearestTriangle = &trianglePlane;
 				}
 			}
-			if (t > 0.0f)
+			if (nearestTriangle != nullptr)
 			{
-				surfels.push_back(surfel);
+				// 只对 nearest hit 执行一次 source shading；远处 hit 不应参与 transport。
+				surfels.push_back(Surfel(nearestPosition, position, *nearestTriangle, light, trianglePlanes));
 				surfelRayIndices.push_back(rayIndex);
 			}
 		}
@@ -714,35 +693,28 @@ glm::vec3* ProjectRadianceFunctionSH(Probe& probe, int bands)
 }
 glm::vec3* ProjectIrradianceFunctionSH(Probe& probe, int bands)
 {
-	glm::vec3* coeffs = new glm::vec3[bands * bands];
-	PrecomputeSHFunctions(probe, bands);
-	for (int i = 0; i < bands * bands; i++)
+	glm::vec3* coeffs = ProjectRadianceFunctionSH(probe, bands);
+	// 没有有效 hit 的 Probe 位于 solid geometry 内或完全处于无 transport 区域，
+	// 保持零 coefficients，避免通过相邻表面看穿遮挡。
+	if (probe.surfels.empty())
+		return coeffs;
+	// Lambertian clamped-cosine convolution 在 SH domain 中是按 band 的解析缩放。
+	// SH3 只需要 l=0..2：A0=PI、A1=2PI/3、A2=PI/4。
+	for (int l = 0; l < bands; ++l)
 	{
-		coeffs[i].r = 0.0f;
-		coeffs[i].g = 0.0f;
-		coeffs[i].b = 0.0f;
-	}
-	const size_t sampleCount = std::min(probe.irradiances.size(), probe.rays.size());
-	for (size_t i = 0; i < sampleCount; ++i)
-	{
-		glm::vec3& irradience = probe.irradiances[i];
-		for (int j = 0; j < bands * bands; j++)
-		{
-			float sh_function = probe.rays[i].sh_functions[j];
-			coeffs[j].r += (irradience.r * sh_function);
-			coeffs[j].g += (irradience.g * sh_function);
-			coeffs[j].b += (irradience.b * sh_function);
-		}
-	}
-	const float scale = probe.rays.empty() ? 0.0f : 4.0f * PI / static_cast<float>(probe.rays.size());
-	for (int i = 0; i < bands * bands; i++)
-	{
-		coeffs[i].r *= scale;
-		coeffs[i].g *= scale;
-		coeffs[i].b *= scale;
+		float convolutionFactor = 0.0f;
+		if (l == 0)
+			convolutionFactor = PI;
+		else if (l == 1)
+			convolutionFactor = 2.0f * PI / 3.0f;
+		else if (l == 2)
+			convolutionFactor = PI / 4.0f;
+		for (int m = -l; m <= l; ++m)
+			coeffs[l * (l + 1) + m] *= convolutionFactor;
 	}
 	return coeffs;
 }
+
 int probe_is_inCube(Probe& probe, int cube_num, glm::vec3 cubePositions[], float cube_length)
 {
 	glm::vec3 pos = probe.position;
