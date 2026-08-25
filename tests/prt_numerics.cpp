@@ -102,6 +102,31 @@ void testSH3ProjectionKeepsQuadraticBand()
     delete[] coefficients;
 }
 
+void testAnalyticConvolutionGivesPiForConstantRadiance()
+{
+    // 分析式 cosine 卷积路径：constant incoming radiance L=1 经 radiance SH 投影
+    // 再卷积后，重建得到的 irradiance 应精确等于 PI（∫ max(cosθ,0) dΩ = PI）。
+    Probe probe(glm::vec3(0.0f));
+    setFibonacciRays(probe, 512);
+    probe.surfels.assign(probe.rays.size(), makeSurfel(glm::vec3(1.0f)));
+
+    glm::vec3* coefficients = ProjectRadianceFunctionSH(probe, 3);
+    ConvolveRadianceToIrradiance(coefficients, 3);
+
+    const glm::vec3 dir = glm::normalize(glm::vec3(0.3f, 0.5f, 0.8f));
+    glm::vec3 irradiance(0.0f);
+    for (int l = 0; l < 3; ++l)
+        for (int m = -l; m <= l; ++m)
+        {
+            const int j = l * (l + 1) + m;
+            const float basis = CalculateSphericalHarmonic(l, m, dir.x, dir.y, dir.z);
+            irradiance += coefficients[j] * basis;
+        }
+    check(std::fabs(irradiance.r - PI) < 0.05f,
+        "分析式 cosine 卷积：constant radiance 应重建为 PI irradiance，得到 " + std::to_string(irradiance.r));
+    delete[] coefficients;
+}
+
 void testDielectricF0UsesIor()
 {
     check(std::fabs(dielectricF0FromIor(1.5f) - 0.04f) < 1.0e-6f,
@@ -205,6 +230,7 @@ int main()
     testConstantRadianceConvolution();
     testConvolutionMixesDirections();
     testSH3ProjectionKeepsQuadraticBand();
+    testAnalyticConvolutionGivesPiForConstantRadiance();
     testDielectricF0UsesIor();
     testCompactedSurfelKeepsRayMapping();
     testOccludedPointLightHasNoEnergyLeak();

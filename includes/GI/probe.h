@@ -285,7 +285,8 @@ public:
 	{
 		GenerateSampleRays();
 		GenerateSurfels(trianglePlanes,light);
-		CalculateIrradiance();
+		// irradiance 改由 ProjectRadianceFunctionSH + 分析式 cosine 卷积得到，
+		// 不再在此执行 O(N^2) 的 Monte-Carlo cosine 卷积，避免无谓开销。
 	}
 
 	float Random()
@@ -293,31 +294,27 @@ public:
 		float random = (float)(rand() % 1000) / 1000.0f;
 		return(random);
 	}
-	void GenerateSampleRays(int N=10)
+	void GenerateSampleRays(int N = 2048)
 	{
 		rays.clear();
-		const char* visualTest = std::getenv("PRT_VISUAL_TEST");
-		const unsigned int seed = visualTest != nullptr && visualTest[0] == '1'
-			? 1337u
-			: static_cast<unsigned int>(time(NULL));
-		srand(seed);
+		rays.reserve(static_cast<size_t>(N));
+		// Fibonacci sphere：在球面上近均匀分布、完全确定且不依赖 RNG。
+		// 相比少量 stratified samples，能显著降低 SH 投影的 Monte-Carlo 方差。
+		const float goldenAngle = PI * (3.0f - sqrt(5.0f));
 		for (int i = 0; i < N; i++)
 		{
-			for (int j = 0; j < N; j++)
-			{
-				float a = (((float)i) + Random()) / (float)N;
-				float b = (((float)j) + Random()) / (float)N;
-				float theta = 2 * acos(sqrt(1 - a));
-				float phi = 2 * PI * b;
-				float x = sin(theta) * cos(phi);
-				float y = sin(theta) * sin(phi);
-				float z = cos(theta);
-				glm::vec3 dir = glm::vec3(x, y, z);
-				Ray ray(position, dir, theta, phi);
-				rays.push_back(ray);
-			}
+			const float z = 1.0f - 2.0f * (static_cast<float>(i) + 0.5f) / static_cast<float>(N);
+			const float radius = sqrt(std::max(0.0f, 1.0f - z * z));
+			const float phi = goldenAngle * static_cast<float>(i);
+			const float x = radius * cos(phi);
+			const float y = radius * sin(phi);
+			const float theta = acos(glm::clamp(z, -1.0f, 1.0f));
+			float phiNormalized = atan2(y, x);
+			if (phiNormalized < 0.0f) phiNormalized += 2.0f * PI;
+			const glm::vec3 dir = glm::vec3(x, y, z);
+			rays.push_back(Ray(position, dir, theta, phiNormalized));
 		}
-	};
+	}
 	
 	////生成均匀分布的方向
 	//std::vector<glm::vec3> genAverDir(int number=100) {
@@ -712,6 +709,30 @@ glm::vec3* ProjectRadianceFunctionSH(Probe& probe, int bands)
 	}
 	return coeffs;
 }
+// 分析式 cosine 卷积：将 incoming radiance 的 SH 系数转换为 irradiance 的 SH 系数。
+// clamped-cosine（max(cosθ,0)）在正交实 SH 基下是对角卷积矩阵，band l 的缩放因子为 A_l
+// （Ramamoorthi & Hanrahan 2001）。相比 Monte-Carlo 逐样本 cosine 卷积，这里方差更低、
+// 且对 SH 表示的卷积是精确的。
+void ConvolveRadianceToIrradiance(glm::vec3* coeffs, int bands)
+{
+	const float convolutionScale[5] = {
+		PI,                // l=0
+		2.0f * PI / 3.0f,  // l=1
+		PI / 4.0f,         // l=2
+		0.0f,              // l=3
+		-PI / 24.0f        // l=4
+	};
+	for (int l = 0; l < bands; ++l)
+	{
+		const float scale = l < 5 ? convolutionScale[l] : 0.0f;
+		for (int m = -l; m <= l; ++m)
+		{
+			const int j = l * (l + 1) + m;
+			coeffs[j] *= scale;
+		}
+	}
+}
+
 glm::vec3* ProjectIrradianceFunctionSH(Probe& probe, int bands)
 {
 	glm::vec3* coeffs = new glm::vec3[bands * bands];

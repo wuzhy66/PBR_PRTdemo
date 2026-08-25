@@ -413,10 +413,11 @@ int main(int argc, char* argv[])
     const glm::vec3 probeGridMax = probePositions.back();
     const glm::vec3 probeGridSize(width, height, depth);
 
-    std::vector<glm::vec3*> all_coeffs; 
+    std::vector<glm::vec3*> all_coeffs;
     for (auto& probe : probes)
     {
-        glm::vec3* coeffs = ProjectIrradianceFunctionSH(probe, bands);
+        glm::vec3* coeffs = ProjectRadianceFunctionSH(probe, bands);
+        ConvolveRadianceToIrradiance(coeffs, bands);
         all_coeffs.push_back(coeffs);
     }
 
@@ -557,8 +558,12 @@ int main(int argc, char* argv[])
         //shadow----------------------------------------------------------------------------------------------------------------------------
         // 0. create depth cubemap transformation matrices
         // -----------------------------------------------
-        float near_plane = 1.0f;
-        float far_plane = 25.0f;
+        // point-light cubemap shadow 的 clip 范围需覆盖整个 scene：
+        // near_plane 取 0.1 避免靠近光源的几何被裁剪而漏阴影；far_plane 取 50 覆盖
+        // 房间对角线（约 29.7），保证光源位于任意房间角落时远墙阴影不被裁剪。
+        // depth 以 linear distance/far_plane 存入 32-bit float cubemap，精度不受影响。
+        float near_plane = 0.1f;
+        float far_plane = 50.0f;
         glm::mat4 shadowProj = glm::perspective(glm::radians(90.0f), (float)SHADOW_WIDTH / (float)SHADOW_HEIGHT, near_plane, far_plane);
         std::vector<glm::mat4> shadowTransforms;
         shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f)));
@@ -659,9 +664,8 @@ int main(int argc, char* argv[])
                 {
                     probe.surfels[i].SetColor(light, trianglePlanes);
                 }
-                probe.CalculateIrradiance();//
-                glm::vec3* coeffs = ProjectIrradianceFunctionSH(probe, bands);
-                //glm::vec3* coeffs = ProjectRadianceFunctionSH(probe, bands);
+                glm::vec3* coeffs = ProjectRadianceFunctionSH(probe, bands);
+                ConvolveRadianceToIrradiance(coeffs, bands);
                 all_coeffs.push_back(coeffs);
             }
             refreshCoefficientTextures(all_coeffs, bands * bands, width, height, depth, coefficientMaps);
@@ -684,9 +688,8 @@ int main(int argc, char* argv[])
                 {
                     probes[probe_compute_offset].surfels[i].SetColor(light, trianglePlanes);
                 }
-                probes[probe_compute_offset].CalculateIrradiance();//
-                glm::vec3* coeffs = ProjectIrradianceFunctionSH(probes[probe_compute_offset], bands);
-                //glm::vec3* coeffs = ProjectRadianceFunctionSH(probes[probe_compute_offset], bands);
+                glm::vec3* coeffs = ProjectRadianceFunctionSH(probes[probe_compute_offset], bands);
+                ConvolveRadianceToIrradiance(coeffs, bands);
                 //all_coeffs.push_back(coeffs);
                 partial_coeffs.push_back(coeffs);
             }

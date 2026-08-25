@@ -59,23 +59,26 @@ uniform vec3 probeGridMin;
 uniform vec3 probeGridMax;
 uniform vec3 probeGridSize;
 
-float ShadowCalculation(vec3 fragPos)
+float ShadowCalculation(vec3 fragPos, vec3 normal, vec3 lightDir)
 {
     vec3 lightPos = light.position;
     // get vector between fragment position and light position
     vec3 fragToLight = fragPos - lightPos;
-    // ise the fragment to light vector to sample from the depth map    
+    // ise the fragment to light vector to sample from the depth map
     float closestDepth = texture(depthMap, fragToLight).r;
     // it is currently in linear range between [0,1], let's re-transform it back to original depth value
     closestDepth *= far_plane;
     // now get current linear depth as the length between the fragment and light position
     float currentDepth = length(fragToLight);
     // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
+    // 法线相关 bias：正对光源的表面用更小 bias，保持阴影边缘贴合几何阴影；
+    // grazing angle 表面（如地面相对高处光源）用更大 bias 抑制 shadow acne，
+    // 避免固定大 bias 造成的 peter-panning。
+    float bias = max(0.05 * (1.0 - abs(dot(normal, lightDir))), 0.005);
+    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;
     // display closestDepth as debug (to visualize depth cubemap)
-    // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
-    
+    // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);
+
     return shadow;
 }
 
@@ -189,7 +192,7 @@ void main()
             vec3 V = normalize(viewPos - FragPos);
             vec3 L = normalize(light.position - FragPos);
             float distance = length(light.position - FragPos);
-            float shadow = useShadow ? ShadowCalculation(FragPos) : 0.0;
+            float shadow = useShadow ? ShadowCalculation(FragPos, N, L) : 0.0;
 
             if(rendererMode == 0)
             {
