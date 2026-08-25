@@ -5,6 +5,10 @@ layout(location = 1) out vec4 IndirectColor;
 const float PI = 3.1415926535f;
 uniform int bands;
 
+// clamped-cosine 卷积核的 SH zonal 系数（Ramamoorthi-Hanrahan）：irradiance = Σ A_l * C_lm * Y_lm。
+// 纹理中存储的是 Radiance SH 系数，因此重建时必须折回 A_l（l>=3 无贡献）。
+const float irradianceKernel[4] = float[4](PI, 2.0 * PI / 3.0, PI / 4.0, 0.0);
+
 struct Material {
     vec3 albedo;
     float metallic;
@@ -37,8 +41,27 @@ uniform sampler3D coeff3DMapr[4];
 uniform sampler3D coeff3DMapg[4];
 uniform sampler3D coeff3DMapb[4];
 //-------------------------------
+// receiver 端 indirect specular 的 specular albedo LUT：A_spec(NdotV)。
+uniform sampler1D specAlbedoLUT;
+//-------------------------------
 vec3 coeffs[16];
 vec3 TexCoord3D;
+
+float CalculateSphericalHarmonic(int l, int m, float x, float y, float z);
+
+// 由 Radiance SH 系数重建沿 dir 的 irradiance：E(dir) = Σ_l A_l Σ_m C_lm Y_lm(dir)。
+vec3 EvalIrradianceFromCoeffs(vec3 dir)
+{
+    vec3 result = vec3(0.0);
+    for (int l = 0; l < bands; l++)
+        for (int m = -l; m <= l; m++)
+        {
+            int j = l * (l + 1) + m;
+            result += coeffs[j] * irradianceKernel[l]
+                * CalculateSphericalHarmonic(l, m, dir.x, dir.y, dir.z);
+        }
+    return result;
+}
 
 void UnpackCoefficientBlock(int offset, vec4 red, vec4 green, vec4 blue)
 {
@@ -71,8 +94,10 @@ float ShadowCalculation(vec3 fragPos)
     // now get current linear depth as the length between the fragment and light position
     float currentDepth = length(fragToLight);
     // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
+    // 4096/face cubemap 下 0.02 约 2.6 个深度 texel；bias 过大产生 peter-panning
+    //（shadow 边界整体偏离 reference 的精确求交），过小则 acne。保持硬 shadow 语义。
+    float bias = 0.02;
+    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;
     // display closestDepth as debug (to visualize depth cubemap)
     // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
     
@@ -256,35 +281,29 @@ void main()
                 texture(coeff3DMapb[3], TexCoord3D));
         }
         //-----------------------
-        vec3 sampleDir = normalize(Normal);
-        vec3 shColor=vec3(0.0);
-        for (int l = 0; l < bands; l++)
-			for (int m = -l; m <= l; m++)
-			{
-				int j = l * (l + 1) + m;
-                vec3 tmp=coeffs[j] * CalculateSphericalHarmonic(l, m, sampleDir.x, sampleDir.y, sampleDir.z);
-//				tmp.r=clamp(tmp.r,0.0f,1.0f);
-//				tmp.g=clamp(tmp.g,0.0f,1.0f);
-//				tmp.b=clamp(tmp.b,0.0f,1.0f);
-				shColor +=tmp;
-//				shColor.r=clamp(shColor.r,0.0f,1.0f);
-//				shColor.g=clamp(shColor.g,0.0f,1.0f);
-//				shColor.b=clamp(shColor.b,0.0f,1.0f);
-			}
+        vec3 N = normalize(Normal);
+        vec3 V = normalize(viewPos - FragPos);
+        float NdotV = max(dot(N, V), 0.0);
         // Irradiance 在物理上非负；低阶 SH truncation 产生的 ringing 不应进入 BRDF 或 tone mapping。
-        vec3 indirectIrradiance = max(shColor, vec3(0.0));
+        vec3 indirectIrradiance = max(EvalIrradianceFromCoeffs(N), vec3(0.0));
         if(rendererMode == 0)
         {
             indirectResult += indirectIrradiance * material.albedo / PI;
         }
         else
         {
-            vec3 N = normalize(Normal);
-            vec3 V = normalize(viewPos - FragPos);
             vec3 F0 = mix(vec3(dielectricF0FromIor(material.ior)), material.albedo, material.metallic);
-            vec3 F = fresnelSchlickRoughness(max(dot(N, V), 0.0), F0, material.roughness);
+            vec3 F = fresnelSchlickRoughness(NdotV, F0, material.roughness);
             vec3 kD = (vec3(1.0) - F) * (1.0 - material.metallic);
             indirectResult += indirectIrradiance * kD * material.albedo / PI;
+            // receiver 端 indirect specular：GGX(roughness=1) 的 specular albedo A_spec(NdotV)
+            // 由确定性 quadrature 预计算成 1D LUT；prefiltered radiance 用同一 radiance SH 场
+            // 沿反射方向 R 重建（roughness=1 时 D=1/π 常量，归一化 prefilter 核 zonal 系数
+            // [1,2/3,1/4] 即 cosθ 核 → E(R)/π）。
+            vec3 R = reflect(-V, N);
+            vec3 E_R = max(EvalIrradianceFromCoeffs(R), vec3(0.0));
+            float specAlbedo = texture(specAlbedoLUT, NdotV).r;
+            indirectResult += specAlbedo * E_R / PI;
         }
     }
    // SSAA resolve 之前始终保存 linear HDR；tone mapping 只能在四个 subpixel 平均之后进行。

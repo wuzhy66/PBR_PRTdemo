@@ -260,7 +260,10 @@ inline bool writeRgbPfm(const std::string& path, const std::vector<float>& rgb,
 {
     std::ofstream file(path.c_str(), std::ios::binary);
     file << "PF\n" << width << ' ' << height << "\n-1.0\n";
-    for (int y = 0; y < height; ++y)
+    // scale=-1.0 表示 top-down（第一行 = 图像顶部）。glReadPixels 返回的 row 0 是
+    // OpenGL 窗口/纹理底部（即图像下部），因此从最后一行倒序写入，使文件第一行
+    // 对应图像上部，符合 PFM convention。
+    for (int y = height - 1; y >= 0; --y)
     {
         const std::size_t rowStart = static_cast<std::size_t>(y) * width * 3u;
         file.write(reinterpret_cast<const char*>(&rgb[rowStart]),

@@ -288,25 +288,18 @@ public:
 		CalculateIrradiance();
 	}
 
-	float Random()
+	void GenerateSampleRays(int N=32)
 	{
-		float random = (float)(rand() % 1000) / 1000.0f;
-		return(random);
-	}
-	void GenerateSampleRays(int N=10)
-	{
+		// 确定性 stratified 球面采样（无 RNG）：cosθ=(i+0.5)/N、φ=(j+0.5)/N*2π。
+		// 相比 rand() jitter 的 Monte Carlo，低差异 cubature 对 3-band SH 的低频
+		// radiance 投影更精确，且消除 wall-clock seed 造成的非确定性。
 		rays.clear();
-		const char* visualTest = std::getenv("PRT_VISUAL_TEST");
-		const unsigned int seed = visualTest != nullptr && visualTest[0] == '1'
-			? 1337u
-			: static_cast<unsigned int>(time(NULL));
-		srand(seed);
 		for (int i = 0; i < N; i++)
 		{
 			for (int j = 0; j < N; j++)
 			{
-				float a = (((float)i) + Random()) / (float)N;
-				float b = (((float)j) + Random()) / (float)N;
+				const float a = (static_cast<float>(i) + 0.5f) / static_cast<float>(N);
+				const float b = (static_cast<float>(j) + 0.5f) / static_cast<float>(N);
 				float theta = 2 * acos(sqrt(1 - a));
 				float phi = 2 * PI * b;
 				float x = sin(theta) * cos(phi);

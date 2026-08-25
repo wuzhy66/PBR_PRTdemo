@@ -60,8 +60,10 @@ const unsigned int SCR_HEIGHT = PrtRenderContract::OutputHeight;
 const unsigned int SSAA_SCALE = PrtRenderContract::SsaaScale;
 const unsigned int SSAA_WIDTH = SCR_WIDTH * SSAA_SCALE;
 const unsigned int SSAA_HEIGHT = SCR_HEIGHT * SSAA_SCALE;
-const unsigned int SHADOW_WIDTH = 2048;
-const unsigned int SHADOW_HEIGHT = 2048;
+// 4096/face 的 cubemap 把 texel 角分辨率减半（20 单位跨度 -> ~0.006 单位/texel），
+// 使 bias 可降到 0.02 而保持 shadow 边界接近 reference 的精确求交。
+const unsigned int SHADOW_WIDTH = 4096;
+const unsigned int SHADOW_HEIGHT = 4096;
 const double MAX_FRAME_RATE = 70.0;
 const std::size_t PERFORMANCE_REPORT_FRAMES = 30;
 const int AUTOMATION_CAPTURE_TIMEOUT_FRAMES = 2100;
@@ -390,16 +392,19 @@ int main(int argc, char* argv[])
 
     std::vector<glm::vec3> probePositions;
     int width=0, height=0, depth=0;
-    for (float z = -9.5f; z <= 9.5f+0.1f; z=z+(9.5f+9.5f)/6.0f)
+    // 10x7x10 = 700 probes（x/z 间距 2.11、y 间距 1.5）。实测加密到 20x13x20
+    // 后间接误差无显著变化（误差受 SH 3-band 截断主导，非空间插值），保持此密度
+    // 以控制 light 变化时 probe 重生成的 offline 成本。
+    for (float z = -9.5f; z <= 9.5f+0.1f; z=z+(9.5f+9.5f)/9.0f)
     {
-        for (float y = 0.5f; y <= 9.5f+0.1f; y=y+(9.5f-0.5f)/3.0f) 
+        for (float y = 0.5f; y <= 9.5f+0.1f; y=y+(9.5f-0.5f)/6.0f)
         {
-            for (float x = -9.5f; x <= 9.5f+0.1f; x=x+(9.5f+9.5f)/6.0f)
+            for (float x = -9.5f; x <= 9.5f+0.1f; x=x+(9.5f+9.5f)/9.0f)
             {
                 probePositions.push_back(glm::vec3(x,y,z));
-                width++; 
+                width++;
             }
-            height++; 
+            height++;
         }
         depth++;
     }
@@ -413,10 +418,12 @@ int main(int argc, char* argv[])
     const glm::vec3 probeGridMax = probePositions.back();
     const glm::vec3 probeGridSize(width, height, depth);
 
-    std::vector<glm::vec3*> all_coeffs; 
+    std::vector<glm::vec3*> all_coeffs;
     for (auto& probe : probes)
     {
-        glm::vec3* coeffs = ProjectIrradianceFunctionSH(probe, bands);
+        // 纹理存储 Radiance SH；diffuse/specular 的 clamped-cosine / GGX 卷积在
+        // shader 端折回（EvalIrradianceFromCoeffs + specAlbedoLUT）。
+        glm::vec3* coeffs = ProjectRadianceFunctionSH(probe, bands);
         all_coeffs.push_back(coeffs);
     }
 
@@ -557,8 +564,10 @@ int main(int argc, char* argv[])
         //shadow----------------------------------------------------------------------------------------------------------------------------
         // 0. create depth cubemap transformation matrices
         // -----------------------------------------------
-        float near_plane = 1.0f;
-        float far_plane = 25.0f;
+        // near 必须覆盖 light 贴近表面（距离 < 1）的情形；far 必须覆盖房间对角线
+        // sqrt(20^2+10^2+20^2)≈30，否则角落表面会因深度超出 far 而被错误全遮挡。
+        float near_plane = 0.1f;
+        float far_plane = 32.0f;
         glm::mat4 shadowProj = glm::perspective(glm::radians(90.0f), (float)SHADOW_WIDTH / (float)SHADOW_HEIGHT, near_plane, far_plane);
         std::vector<glm::mat4> shadowTransforms;
         shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f)));
@@ -659,9 +668,7 @@ int main(int argc, char* argv[])
                 {
                     probe.surfels[i].SetColor(light, trianglePlanes);
                 }
-                probe.CalculateIrradiance();//
-                glm::vec3* coeffs = ProjectIrradianceFunctionSH(probe, bands);
-                //glm::vec3* coeffs = ProjectRadianceFunctionSH(probe, bands);
+                glm::vec3* coeffs = ProjectRadianceFunctionSH(probe, bands);
                 all_coeffs.push_back(coeffs);
             }
             refreshCoefficientTextures(all_coeffs, bands * bands, width, height, depth, coefficientMaps);
@@ -684,9 +691,7 @@ int main(int argc, char* argv[])
                 {
                     probes[probe_compute_offset].surfels[i].SetColor(light, trianglePlanes);
                 }
-                probes[probe_compute_offset].CalculateIrradiance();//
-                glm::vec3* coeffs = ProjectIrradianceFunctionSH(probes[probe_compute_offset], bands);
-                //glm::vec3* coeffs = ProjectRadianceFunctionSH(probes[probe_compute_offset], bands);
+                glm::vec3* coeffs = ProjectRadianceFunctionSH(probes[probe_compute_offset], bands);
                 //all_coeffs.push_back(coeffs);
                 partial_coeffs.push_back(coeffs);
             }
@@ -1075,8 +1080,85 @@ bool configureRenderer(int argc, char* argv[])
     return true;
 }
 
+// ----------------------------------------------------------------------------
+// receiver 端 indirect specular 的 1D LUT：A_spec(NdotV) = ∫_hemi f_spec·cosθi dωi。
+// f_spec = D·G·F/(4 n_dot_v n_dot_l + 0.001)，与 reference 逐 sample 公式一致。
+// 确定性 stratified quadrature（无 RNG、无 wall clock），随 material 参数自动重建；
+// 存于 GL_TEXTURE14，被 lightingShader / CubeShader 的 specAlbedoLUT 采样。
+// ----------------------------------------------------------------------------
+static unsigned int gSpecAlbedoLUT = 0;
+static float gSpecLutMetallic = -1.0f;
+static float gSpecLutRoughness = -1.0f;
+static float gSpecLutIor = -1.0f;
+
+float ComputeSpecularAlbedo(float nDotV, float metallic, float roughness, float ior)
+{
+    const int M = 64, N = 32;
+    const float f0Scalar = dielectricF0FromIor(ior);
+    const glm::vec3 F0 = glm::mix(glm::vec3(f0Scalar), glm::vec3(1.0f), metallic);
+    const glm::vec3 normal(0.0f, 0.0f, 1.0f);
+    const float sinV = sqrt(std::max(1.0f - nDotV * nDotV, 0.0f));
+    const glm::vec3 viewDir(sinV, 0.0f, nDotV);
+    double sum = 0.0;
+    for (int i = 0; i < M; i++)
+    {
+        const float cosT = (i + 0.5f) / static_cast<float>(M);
+        const float sinT = sqrt(std::max(1.0f - cosT * cosT, 0.0f));
+        for (int j = 0; j < N; j++)
+        {
+            const float phi = (j + 0.5f) / static_cast<float>(N) * 2.0f * PI;
+            const glm::vec3 lightDir(sinT * cos(phi), sinT * sin(phi), cosT);
+            const glm::vec3 H = glm::normalize(viewDir + lightDir);
+            const float nDotL = std::max(glm::dot(normal, lightDir), 0.0f);
+            const float nDotH = std::max(glm::dot(normal, H), 0.0f);
+            const float hDotV = std::max(glm::dot(H, viewDir), 0.0f);
+            const float ndf = DistributionGGX(normal, H, roughness);
+            const float geometry = GeometrySmith(normal, viewDir, lightDir, roughness);
+            const glm::vec3 F = fresnelSchlick(hDotV, F0);
+            const float denom = 4.0f * std::max(nDotV, 0.0f) * nDotL + 0.001f;
+            // f_spec·cosθi = D·G·F·cosθi/(4 n_dot_v n_dot_l + 0.001)；标量 F0 下三通道一致。
+            sum += static_cast<double>(ndf) * geometry * cosT / denom * F.r;
+        }
+    }
+    // ∫_hemi g dω = ∫_0^1 ∫_0^{2π} g d(cosθ) dφ；cosθ/φ 均匀网格权重 (1/M)*(2π/N)。
+    return static_cast<float>(sum * (1.0 / M) * (2.0 * PI / N));
+}
+
+unsigned int CreateSpecularAlbedoLUT(float metallic, float roughness, float ior)
+{
+    const int samples = 64;
+    std::vector<float> data(samples);
+    for (int i = 0; i < samples; i++)
+        data[i] = ComputeSpecularAlbedo(static_cast<float>(i) / (samples - 1), metallic, roughness, ior);
+    unsigned int textureID;
+    glGenTextures(1, &textureID);
+    glBindTexture(GL_TEXTURE_1D, textureID);
+    glTexImage1D(GL_TEXTURE_1D, 0, GL_R32F, samples, 0, GL_RED, GL_FLOAT, data.data());
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    return textureID;
+}
+
+void EnsureSpecularAlbedoLUT(float metallic, float roughness, float ior)
+{
+    if (gSpecAlbedoLUT != 0 && metallic == gSpecLutMetallic
+        && roughness == gSpecLutRoughness && ior == gSpecLutIor)
+        return;
+    if (gSpecAlbedoLUT != 0)
+        glDeleteTextures(1, &gSpecAlbedoLUT);
+    gSpecAlbedoLUT = CreateSpecularAlbedoLUT(metallic, roughness, ior);
+    gSpecLutMetallic = metallic;
+    gSpecLutRoughness = roughness;
+    gSpecLutIor = ior;
+    glActiveTexture(GL_TEXTURE14);
+    glBindTexture(GL_TEXTURE_1D, gSpecAlbedoLUT);
+}
+
 void setRendererUniforms(Shader& shader)
 {
+    EnsureSpecularAlbedoLUT(generalMaterial.metallic, generalMaterial.roughness, generalMaterial.ior);
+    shader.setInt("specAlbedoLUT", 14);
     shader.setInt("rendererMode", static_cast<int>(rendererMode));
     shader.setVec3("light.color", light.color);
     shader.setVec3("light.ambient", light.ambient);

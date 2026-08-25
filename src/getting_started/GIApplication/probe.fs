@@ -59,18 +59,14 @@ void main()
 {
 	vec3 sampleDir = normalize(FragPos-probePos);
     vec3 shColor=vec3(0.0f);
+    // 纹理/系数现在存储 Radiance SH，可视化时折回 clamped-cosine 卷积核 A_l 以保持 irradiance。
+    const float irradianceKernel[4] = float[4](PI, 2.0 * PI / 3.0, PI / 4.0, 0.0);
     for (int l = 0; l < bands; l++)
 			for (int m = -l; m <= l; m++)
 			{
 				int j = l * (l + 1) + m;
-				vec3 tmp=coeffs[j] * CalculateSphericalHarmonic(l, m, sampleDir.x, sampleDir.y, sampleDir.z);
-//				tmp.r=clamp(tmp.r,0.0f,1.0f);
-//				tmp.g=clamp(tmp.g,0.0f,1.0f);
-//				tmp.b=clamp(tmp.b,0.0f,1.0f);
+				vec3 tmp=coeffs[j] * irradianceKernel[l] * CalculateSphericalHarmonic(l, m, sampleDir.x, sampleDir.y, sampleDir.z);
 				shColor +=tmp;
-//				shColor.r=clamp(shColor.r,0.0f,1.0f);
-//				shColor.g=clamp(shColor.g,0.0f,1.0f);
-//				shColor.b=clamp(shColor.b,0.0f,1.0f);
 			}
 	vec3 result = max(shColor, vec3(0.0))/PI;
     FragColor = vec4(result, 1.0);
