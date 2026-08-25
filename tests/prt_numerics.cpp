@@ -89,17 +89,112 @@ void testSH3ProjectionKeepsQuadraticBand()
 {
     Probe probe(glm::vec3(0.0f));
     setFibonacciRays(probe, 512);
-    probe.irradiances.clear();
-    for (const Ray& ray : probe.rays)
+    probe.surfels.clear();
+    probe.surfelRayIndices.clear();
+    for (std::size_t i = 0; i < probe.rays.size(); ++i)
     {
-        const float quadraticSignal = ray.direction.z * ray.direction.z;
-        probe.irradiances.push_back(glm::vec3(quadraticSignal));
+        const float quadraticSignal = probe.rays[i].direction.z * probe.rays[i].direction.z;
+        probe.surfels.push_back(makeSurfel(glm::vec3(quadraticSignal)));
+        probe.surfelRayIndices.push_back(i);
     }
 
     glm::vec3* coefficients = ProjectIrradianceFunctionSH(probe, 3);
     check(std::fabs(coefficients[6].r) > 0.1f,
         "SH3 应保留 l=2,m=0 coefficient，而不是退化为 SH2");
     delete[] coefficients;
+}
+
+void testDeterministicProbeSampling()
+{
+    Probe first(glm::vec3(1.0f, 2.0f, 3.0f));
+    Probe second(glm::vec3(-4.0f, 5.0f, -6.0f));
+    check(first.rays.size() == 256 && second.rays.size() == first.rays.size(),
+        "默认 Probe sampling 应使用固定 256 个 directions");
+    float maximumDifference = 0.0f;
+    glm::vec3 averageDirection(0.0f);
+    for (std::size_t i = 0; i < first.rays.size(); ++i)
+    {
+        maximumDifference = std::max(maximumDifference,
+            glm::length(first.rays[i].direction - second.rays[i].direction));
+        averageDirection += first.rays[i].direction;
+    }
+    averageDirection /= static_cast<float>(first.rays.size());
+    check(maximumDifference < 1.0e-7f,
+        "所有 Probe 应使用与 position 和 wall clock 无关的相同 direction sequence");
+    check(glm::length(averageDirection) < 1.0e-3f,
+        "low-discrepancy sphere samples 的一阶矩应接近零");
+}
+
+void testAnalyticLambertConvolution()
+{
+    Probe probe(glm::vec3(0.0f));
+    setFibonacciRays(probe, 1024);
+    probe.surfels.assign(probe.rays.size(), makeSurfel(glm::vec3(1.0f, 0.5f, 0.25f)));
+    probe.surfelRayIndices.resize(probe.rays.size());
+    for (std::size_t i = 0; i < probe.rays.size(); ++i)
+        probe.surfelRayIndices[i] = i;
+
+    glm::vec3* coefficients = ProjectIrradianceFunctionSH(probe, 3);
+    const float reconstructed = coefficients[0].r * CalculateSphericalHarmonic(0, 0, 0.0f, 0.0f, 1.0f);
+    check(std::fabs(reconstructed - PI) < 0.01f,
+        "constant radiance 经 analytic Lambert SH convolution 后应得到 PI * radiance");
+    delete[] coefficients;
+}
+
+void testInvalidProbeHasNoTransport()
+{
+    Probe probe(glm::vec3(0.0f));
+    setFibonacciRays(probe, 128);
+    probe.surfels.assign(probe.rays.size(), makeSurfel(glm::vec3(10.0f)));
+    probe.surfelRayIndices.resize(probe.rays.size());
+    for (std::size_t i = 0; i < probe.rays.size(); ++i)
+        probe.surfelRayIndices[i] = i;
+    probe.valid = false;
+
+    glm::vec3* coefficients = ProjectIrradianceFunctionSH(probe, 3);
+    float maximumMagnitude = 0.0f;
+    for (int i = 0; i < 9; ++i)
+        maximumMagnitude = std::max(maximumMagnitude, glm::length(coefficients[i]));
+    check(maximumMagnitude == 0.0f,
+        "solid 内 invalid Probe 不应向 trilinear reconstruction 注入 transport energy");
+    delete[] coefficients;
+}
+
+void testValidityAwareTrilinearNormalization()
+{
+    const float cornerWeights[8] = {
+        0.21f, 0.09f, 0.14f, 0.06f,
+        0.21f, 0.09f, 0.14f, 0.06f
+    };
+    const float coefficientValues[8] = {
+        2.0f, 0.0f, 2.0f, 0.0f,
+        2.0f, 0.0f, 2.0f, 0.0f
+    };
+    const bool valid[8] = {
+        true, false, true, false,
+        true, false, true, false
+    };
+
+    float interpolatedCoefficient = 0.0f;
+    float interpolatedValidity = 0.0f;
+    for (int corner = 0; corner < 8; ++corner)
+    {
+        interpolatedCoefficient += cornerWeights[corner] * coefficientValues[corner];
+        interpolatedValidity += cornerWeights[corner] * (valid[corner] ? 1.0f : 0.0f);
+    }
+    const float reconstructed = interpolatedValidity > 1.0e-8f
+        ? interpolatedCoefficient / interpolatedValidity
+        : 0.0f;
+    check(std::fabs(reconstructed - 2.0f) < 1.0e-6f,
+        "validity-aware reconstruction 应保持有效 Probe 的 constant field，而不是被 invalid corners 压暗");
+
+    float noValidWeight = 0.0f;
+    float noValidCoefficient = 0.0f;
+    const float noValidResult = noValidWeight > 1.0e-8f
+        ? noValidCoefficient / noValidWeight
+        : 0.0f;
+    check(noValidResult == 0.0f,
+        "cell 的八个 Probe 全部 invalid 时 reconstruction 应安全返回零");
 }
 
 void testDielectricF0UsesIor()
@@ -164,6 +259,55 @@ void testCompactedSurfelKeepsRayMapping()
     delete[] coefficients;
 }
 
+void testInverseSquarePointLightRatio()
+{
+    const bool previousProbeShadow = probe_useShadow;
+    probe_useShadow = false;
+
+    glm::vec3 fragPosition(0.0f);
+    glm::vec3 viewPosition(0.0f, 0.0f, 1.0f);
+    glm::vec3 normal(0.0f, 0.0f, 1.0f);
+    Material material = makeMaterial();
+    Light nearLight = makeLight();
+    nearLight.position = glm::vec3(0.0f, 0.0f, 2.0f);
+    Light farLight = nearLight;
+    farLight.position = glm::vec3(0.0f, 0.0f, 4.0f);
+    std::vector<TrianglePlane> triangles;
+
+    const glm::vec3 nearResult = getFragColor(
+        fragPosition, viewPosition, normal, material, nearLight, triangles);
+    const glm::vec3 farResult = getFragColor(
+        fragPosition, viewPosition, normal, material, farLight, triangles);
+#ifndef PRT_TEST_PHONG
+    check(std::fabs(nearResult.r / farResult.r - 4.0f) < 1.0e-4f,
+        "PBR point-light radiance 应严格服从 inverse-square distance ratio");
+#endif
+    probe_useShadow = previousProbeShadow;
+}
+
+void testPbrGrazingConfigurationIsFinite()
+{
+#ifndef PRT_TEST_PHONG
+    const bool previousProbeShadow = probe_useShadow;
+    probe_useShadow = false;
+    glm::vec3 fragPosition(0.0f);
+    glm::vec3 viewPosition(1.0f, 0.0f, 1.0e-5f);
+    glm::vec3 normal(0.0f, 0.0f, 1.0f);
+    Material material = makeMaterial();
+    material.roughness = 1.0f;
+    Light light = makeLight();
+    light.position = glm::vec3(-1.0f, 0.0f, 1.0e-5f);
+    std::vector<TrianglePlane> triangles;
+    const glm::vec3 result = getFragColor(
+        fragPosition, viewPosition, normal, material, light, triangles);
+    check(std::isfinite(result.r) && std::isfinite(result.g) && std::isfinite(result.b),
+        "V+L 近退化且 grazing 时 PBR response 必须保持 finite");
+    check(result.r >= 0.0f && result.g >= 0.0f && result.b >= 0.0f,
+        "PBR response 不应产生负 radiance");
+    probe_useShadow = previousProbeShadow;
+#endif
+}
+
 void testOccludedPointLightHasNoEnergyLeak()
 {
     const bool previousProbeShadow = probe_useShadow;
@@ -205,8 +349,14 @@ int main()
     testConstantRadianceConvolution();
     testConvolutionMixesDirections();
     testSH3ProjectionKeepsQuadraticBand();
+    testDeterministicProbeSampling();
+    testAnalyticLambertConvolution();
+    testInvalidProbeHasNoTransport();
+    testValidityAwareTrilinearNormalization();
     testDielectricF0UsesIor();
     testCompactedSurfelKeepsRayMapping();
+    testInverseSquarePointLightRatio();
+    testPbrGrazingConfigurationIsFinite();
     testOccludedPointLightHasNoEnergyLeak();
 
     if (failures != 0)

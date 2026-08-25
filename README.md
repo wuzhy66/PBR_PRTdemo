@@ -171,22 +171,16 @@ linear direct + linear indirect
 
 ```text
 Scene triangles
-    → uniform sphere Ray samples
+    → 256-direction spherical Fibonacci samples
     → nearest triangle intersection
     → compacted Surfels + original Ray index
-    → cosine-weighted Irradiance convolution
-    → SH projection
+    → incoming radiance SH projection
+    → analytic Lambert clamped-cosine convolution in SH
     → RGB coefficient 3D textures
-    → shader trilinear interpolation + SH reconstruction
+    → receiver-normal-offset trilinear query + SH reconstruction
 ```
 
-对于均匀球面采样，Irradiance 使用 Monte Carlo estimator：
-
-```text
-E(n) ≈ (4π / N) Σ L(ωj) max(dot(n, ωj), 0)
-```
-
-其中 `N` 是总 Ray sample 数；未命中的 Ray 视为零 radiance，不能从归一化分母中移除。对于 constant radiance `L`，结果应收敛到 `πL`。由于 Surfel 会过滤未命中的 Ray，`surfelRayIndices` 用于保持 Surfel 与原始 direction/SH basis 的映射。
+固定 SH3 使用解析 convolution factors：`A0=π`、`A1=2π/3`、`A2=π/4`。未命中的 Ray 以零 radiance 参与 `4π/N` Monte Carlo projection normalization；`surfelRayIndices` 保持 compacted Surfel 与原始 direction/SH basis 的映射。Solid 内 Probe 被标记为 invalid 并输出零 coefficients，不再通过移除所在 cube 的方式让 Probe 人为看穿实体。GPU reconstruction 按 grid-derived spacing 沿 receiver normal 偏移查询位置，同步插值 coefficient 与 validity textures，并用有效 Probe 的 trilinear weight sum 重新归一化，因此 invalid corners 不会在 cube 周围制造额外暗化；八个 corners 全部 invalid 时才返回零 irradiance。
 
 主要实现位置：
 
@@ -321,7 +315,7 @@ One-shot automation 使用固定 ABI。调用方设置以下 environment variabl
 <output-root>/cases/<case-id>/state.json
 ```
 
-`realtime.png` 是不含 light/Probe visualization overlay 的 `800x600` RGB8 final display image；`indirect-linear.pfm` 是 `800x600` RGB32F linear-HDR indirect-only buffer。程序只在三份文件完整写入后返回 `0`。
+`realtime.png` 是不含 light/Probe visualization overlay 的 `800x600` RGB8 final display image；automation 先将 combined lighting resolve 到 dedicated RGB32F framebuffer，再由 CPU 执行 Reinhard、exact sRGB 与 round-to-nearest RGB8 encoding，避免依赖 default framebuffer format/dithering。`indirect-linear.pfm` 是 `800x600` RGB32F linear-HDR indirect-only buffer。三份输出先分别写入并 flush 同目录 temporary file，再 commit 为最终文件名；程序只在全部 commit 后返回 `0`，non-finite buffer、写出或 rename 失败会清理本次 partial case directory 并返回 non-zero。
 
 ## Repository layout
 
@@ -350,6 +344,6 @@ One-shot automation 使用固定 ABI。调用方设置以下 environment variabl
 - Windows build 通过 `vswhere` 动态发现任一 VS2022 edition 与 bundled CMake/Ninja；Linux build 使用 PATH 中的 CMake/Ninja/compiler 和 system graphics development packages。
 - 无 GPU/headless Linux 可以通过 Mesa llvmpipe + Xvfb 运行 deterministic one-shot evaluation，但该路径只适合 image correctness/模型能力评分，不代表真实 GPU FPS、driver behavior 或 RenderDoc performance profile。
 - RenderDoc frame capture 仍应在带真实 GPU 和可用 display server 的 workstation 上进行；llvmpipe 路径不是 GPU profiling substitute。
-- Probe/Surfel 与 Irradiance convolution 主要在 CPU 上计算；增加 Probe、Ray 或 SH band 数会明显增加初始化和动态更新成本。
+- Probe/Surfel intersection、source visibility 与 SH projection 主要在 CPU 上计算；增加 Probe、Ray 或 SH band 数会明显增加初始化和动态更新成本。
 - SH3 是固定自动化模式；交互切换 SH2/SH4 用于 compatibility/debug，不改变正式 render contract。
 - 这是实验性 renderer，resource lifetime、raw pointer 与 OpenGL object ownership 仍有进一步收敛空间。

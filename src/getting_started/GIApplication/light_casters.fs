@@ -36,9 +36,22 @@ uniform Light light;
 uniform sampler3D coeff3DMapr[4];
 uniform sampler3D coeff3DMapg[4];
 uniform sampler3D coeff3DMapb[4];
+uniform sampler3D probeValidityMap;
+uniform vec3 probeGridMin;
+uniform vec3 probeGridMax;
+uniform vec3 probeGridSize;
+uniform vec3 probeGridSpacing;
 //-------------------------------
 vec3 coeffs[16];
 vec3 TexCoord3D;
+float probeValidWeightSum;
+
+vec4 NormalizeValidProbeWeights(vec4 interpolatedCoefficients)
+{
+    return probeValidWeightSum > 1.0e-8
+        ? interpolatedCoefficients / probeValidWeightSum
+        : vec4(0.0);
+}
 
 void UnpackCoefficientBlock(int offset, vec4 red, vec4 green, vec4 blue)
 {
@@ -55,11 +68,8 @@ uniform bool useShadow;
 uniform bool show_directLight;
 uniform bool show_indirectLight;
 uniform int rendererMode; // 0 = Phong, 1 = PBR
-uniform vec3 probeGridMin;
-uniform vec3 probeGridMax;
-uniform vec3 probeGridSize;
 
-float ShadowCalculation(vec3 fragPos)
+float ShadowCalculation(vec3 fragPos, vec3 normal, vec3 lightDirection)
 {
     vec3 lightPos = light.position;
     // get vector between fragment position and light position
@@ -70,9 +80,13 @@ float ShadowCalculation(vec3 fragPos)
     closestDepth *= far_plane;
     // now get current linear depth as the length between the fragment and light position
     float currentDepth = length(fragToLight);
-    // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
+    // 一个 cubemap texel 覆盖约 PI/(2*resolution) radians；用 receiver distance
+    // 与 grazing slope 推导 world-space comparison bias，避免固定 bias 造成 detached shadow。
+    const float shadowResolution = 2048.0;
+    float texelWorldSize = currentDepth * (0.5 * PI / shadowResolution);
+    float slope = 1.0 - max(dot(normal, lightDirection), 0.0);
+    float bias = max(2.0e-4, texelWorldSize * (1.0 + 1.5 * slope));
+    float shadow = currentDepth - bias > closestDepth ? 1.0 : 0.0;
     // display closestDepth as debug (to visualize depth cubemap)
     // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
     
@@ -140,26 +154,14 @@ float DistributionGGX(vec3 N, vec3 H, float roughness)
     return nom / denom;
 }
 // ----------------------------------------------------------------------------
-float GeometrySchlickGGX(float NdotV, float roughness)
+float GeometrySmithGGXCorrelated(float NdotV, float NdotL, float roughness)
 {
-
-    float r = (roughness + 1.0);
-    float k = (r*r) / 8.0;
-
-    float nom   = NdotV;
-    float denom = NdotV * (1.0 - k) + k;
-
-    return nom / denom;
-}
-// ----------------------------------------------------------------------------
-float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
-{
-    float NdotV = max(dot(N, V), 0.0);
-    float NdotL = max(dot(N, L), 0.0);
-    float ggx2 = GeometrySchlickGGX(NdotV, roughness);
-    float ggx1 = GeometrySchlickGGX(NdotL, roughness);
-
-    return ggx1 * ggx2;
+    float alpha = max(roughness * roughness, 1.0e-4);
+    float alpha2 = alpha * alpha;
+    float lambdaV = NdotL * sqrt(max(NdotV * NdotV * (1.0 - alpha2) + alpha2, 0.0));
+    float lambdaL = NdotV * sqrt(max(NdotL * NdotL * (1.0 - alpha2) + alpha2, 0.0));
+    float denominator = lambdaV + lambdaL;
+    return denominator > 0.0 ? 0.5 / denominator : 0.0;
 }
 // ----------------------------------------------------------------------------
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
@@ -189,7 +191,7 @@ void main()
             vec3 V = normalize(viewPos - FragPos);
             vec3 L = normalize(light.position - FragPos);
             float distance = length(light.position - FragPos);
-            float shadow = useShadow ? ShadowCalculation(FragPos) : 0.0;
+            float shadow = useShadow ? ShadowCalculation(FragPos, N, L) : 0.0;
 
             if(rendererMode == 0)
             {
@@ -207,53 +209,65 @@ void main()
             }
             else
             {
-                vec3 H = normalize(V + L);
-                vec3 F0 = mix(vec3(dielectricF0FromIor(material.ior)), material.albedo, material.metallic);
-                vec3 radiance = light.color / (distance * distance);
-                float NDF = DistributionGGX(N, H, material.roughness);
-                float G = GeometrySmith(N, V, L, material.roughness);
-                vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-                vec3 numerator = NDF * G * F;
-                float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.001;
-                vec3 specular = numerator / denominator;
-                vec3 kD = (vec3(1.0) - F) * (1.0 - material.metallic);
+                float NdotV = max(dot(N, V), 0.0);
                 float NdotL = max(dot(N, L), 0.0);
-                directResult += (1.0 - shadow) * (kD * material.albedo / PI + specular) * radiance * NdotL;
+                vec3 halfVector = V + L;
+                float halfLengthSquared = dot(halfVector, halfVector);
+                if(NdotV > 0.0 && NdotL > 0.0 && halfLengthSquared > 1.0e-12)
+                {
+                    vec3 H = halfVector * inversesqrt(halfLengthSquared);
+                    vec3 F0 = mix(vec3(dielectricF0FromIor(material.ior)), material.albedo, material.metallic);
+                    vec3 radiance = light.color / (distance * distance);
+                    float NDF = DistributionGGX(N, H, material.roughness);
+                    float visibility = GeometrySmithGGXCorrelated(NdotV, NdotL, material.roughness);
+                    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+                    vec3 specular = NDF * visibility * F;
+                    vec3 kD = (vec3(1.0) - F) * (1.0 - material.metallic);
+                    directResult += (1.0 - shadow)
+                        * (kD * material.albedo / PI + specular) * radiance * NdotL;
+                }
             }
         }
         
     if(show_indirectLight)
     {
+        // 沿 receiver normal 在一个小比例的 Probe spacing 上查询，避免 surface 背侧或
+        // solid 内 Probe coefficients 跨过墙面/cube face 泄漏到当前 receiver。
+        float normalOffsetDistance = min(probeGridSpacing.x, min(probeGridSpacing.y, probeGridSpacing.z)) * 0.08;
+        vec3 queryPosition = FragPos + normalize(Normal) * normalOffsetDistance;
         vec3 normalizedGridPosition = clamp(
-            (FragPos - probeGridMin) / (probeGridMax - probeGridMin),
+            (queryPosition - probeGridMin) / (probeGridMax - probeGridMin),
             vec3(0.0), vec3(1.0));
         vec3 probeGridIndex = normalizedGridPosition * (probeGridSize - vec3(1.0));
-        // OpenGL normalized texture coordinates 指向 texel center，而不是 texture 边界。
+        // OpenGL linear filtering 正好计算同一 cell 的 trilinear interpolation。
+        // validity texture 使用同一 coordinate 插值有效 corner 权重和，再对 coefficient
+        // interpolation 归一化；invalid Probe 的零 coefficients 因而不会压暗有效邻居。
         TexCoord3D = (probeGridIndex + vec3(0.5)) / probeGridSize;
+        probeValidWeightSum = clamp(texture(probeValidityMap, TexCoord3D).r, 0.0, 1.0);
         //-----------------------
         // GLSL 3.30 要求 sampler array 使用 compile-time constant index。
         // 先显式读取每个 RGBA coefficient block，再按 band count 解包。
         UnpackCoefficientBlock(0,
-            texture(coeff3DMapr[0], TexCoord3D),
-            texture(coeff3DMapg[0], TexCoord3D),
-            texture(coeff3DMapb[0], TexCoord3D));
+            NormalizeValidProbeWeights(texture(coeff3DMapr[0], TexCoord3D)),
+            NormalizeValidProbeWeights(texture(coeff3DMapg[0], TexCoord3D)),
+            NormalizeValidProbeWeights(texture(coeff3DMapb[0], TexCoord3D)));
         if(bands >= 3)
         {
             UnpackCoefficientBlock(4,
-                texture(coeff3DMapr[1], TexCoord3D),
-                texture(coeff3DMapg[1], TexCoord3D),
-                texture(coeff3DMapb[1], TexCoord3D));
+                NormalizeValidProbeWeights(texture(coeff3DMapr[1], TexCoord3D)),
+                NormalizeValidProbeWeights(texture(coeff3DMapg[1], TexCoord3D)),
+                NormalizeValidProbeWeights(texture(coeff3DMapb[1], TexCoord3D)));
             UnpackCoefficientBlock(8,
-                texture(coeff3DMapr[2], TexCoord3D),
-                texture(coeff3DMapg[2], TexCoord3D),
-                texture(coeff3DMapb[2], TexCoord3D));
+                NormalizeValidProbeWeights(texture(coeff3DMapr[2], TexCoord3D)),
+                NormalizeValidProbeWeights(texture(coeff3DMapg[2], TexCoord3D)),
+                NormalizeValidProbeWeights(texture(coeff3DMapb[2], TexCoord3D)));
         }
         if(bands == 4)
         {
             UnpackCoefficientBlock(12,
-                texture(coeff3DMapr[3], TexCoord3D),
-                texture(coeff3DMapg[3], TexCoord3D),
-                texture(coeff3DMapb[3], TexCoord3D));
+                NormalizeValidProbeWeights(texture(coeff3DMapr[3], TexCoord3D)),
+                NormalizeValidProbeWeights(texture(coeff3DMapg[3], TexCoord3D)),
+                NormalizeValidProbeWeights(texture(coeff3DMapb[3], TexCoord3D)));
         }
         //-----------------------
         vec3 sampleDir = normalize(Normal);

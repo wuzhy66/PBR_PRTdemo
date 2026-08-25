@@ -1,9 +1,11 @@
 #include "realtime_capture.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -72,13 +74,30 @@ int main()
     require(record.find("\"position\":[0.0000000") < record.find("\"position\":[1.0000000"),
         "记录应按 render state 排序，而不是保存采集顺序");
 
+    require(PrtRealtimeCapture::encodeDisplayChannel(-1.0f) == 0,
+        "negative linear value 应在 display transform 前 clamp 到 zero");
+    require(PrtRealtimeCapture::encodeDisplayChannel(0.0f) == 0,
+        "linear zero 应编码为 sRGB zero");
+    require(PrtRealtimeCapture::encodeDisplayChannel(1.0f) == 188,
+        "linear 1 经 Reinhard 后为 0.5，exact sRGB round-to-nearest 应为 188");
+
     const std::string outputRoot = "prt-realtime-capture-output";
     const std::string existingCase = PrtRealtimeCapture::joinPath(
         PrtRealtimeCapture::joinPath(outputRoot, "cases"), "case-existing");
     require(PrtRealtimeCapture::createDirectories(existingCase), "应能创建 existing case fixture");
     const std::vector<float> onePixel(3u, 0.0f);
-    require(!PrtRealtimeCapture::captureFrame(outputRoot, "case-existing", state, 1, 1, onePixel),
+    require(!PrtRealtimeCapture::captureFrame(
+        outputRoot, "case-existing", state, 1, 1, onePixel, onePixel),
         "existing case directory 必须在 GPU readback 前被拒绝");
+
+    const std::vector<float> nonFinitePixel(3u, std::numeric_limits<float>::quiet_NaN());
+    require(!PrtRealtimeCapture::captureFrame(
+        outputRoot, "case-non-finite", state, 1, 1, nonFinitePixel, onePixel),
+        "non-finite linear buffer 必须使 export 失败");
+    const std::string nonFiniteCase = PrtRealtimeCapture::joinPath(
+        PrtRealtimeCapture::joinPath(outputRoot, "cases"), "case-non-finite");
+    require(!PrtRealtimeCapture::directoryExists(nonFiniteCase),
+        "export 失败后不得留下 partial case directory");
 
     input.close();
     std::remove(path.c_str());
