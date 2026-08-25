@@ -36,16 +36,43 @@ uniform Light light;
 uniform sampler3D coeff3DMapr[4];
 uniform sampler3D coeff3DMapg[4];
 uniform sampler3D coeff3DMapb[4];
+uniform sampler3D probeValidityMap;
 //-------------------------------
 vec3 coeffs[16];
 vec3 TexCoord3D;
 
-void UnpackCoefficientBlock(int offset, vec4 red, vec4 green, vec4 blue)
+void AccumulateCoefficientBlock(int offset, vec4 red, vec4 green, vec4 blue, float weight)
 {
-    coeffs[offset + 0] = vec3(red.x, green.x, blue.x);
-    coeffs[offset + 1] = vec3(red.y, green.y, blue.y);
-    coeffs[offset + 2] = vec3(red.z, green.z, blue.z);
-    coeffs[offset + 3] = vec3(red.w, green.w, blue.w);
+    coeffs[offset + 0] += weight * vec3(red.x, green.x, blue.x);
+    coeffs[offset + 1] += weight * vec3(red.y, green.y, blue.y);
+    coeffs[offset + 2] += weight * vec3(red.z, green.z, blue.z);
+    coeffs[offset + 3] += weight * vec3(red.w, green.w, blue.w);
+}
+
+void AccumulateProbeCoefficients(ivec3 probeIndex, float weight)
+{
+    AccumulateCoefficientBlock(0,
+        texelFetch(coeff3DMapr[0], probeIndex, 0),
+        texelFetch(coeff3DMapg[0], probeIndex, 0),
+        texelFetch(coeff3DMapb[0], probeIndex, 0), weight);
+    if(bands >= 3)
+    {
+        AccumulateCoefficientBlock(4,
+            texelFetch(coeff3DMapr[1], probeIndex, 0),
+            texelFetch(coeff3DMapg[1], probeIndex, 0),
+            texelFetch(coeff3DMapb[1], probeIndex, 0), weight);
+        AccumulateCoefficientBlock(8,
+            texelFetch(coeff3DMapr[2], probeIndex, 0),
+            texelFetch(coeff3DMapg[2], probeIndex, 0),
+            texelFetch(coeff3DMapb[2], probeIndex, 0), weight);
+    }
+    if(bands == 4)
+    {
+        AccumulateCoefficientBlock(12,
+            texelFetch(coeff3DMapr[3], probeIndex, 0),
+            texelFetch(coeff3DMapg[3], probeIndex, 0),
+            texelFetch(coeff3DMapb[3], probeIndex, 0), weight);
+    }
 }
 
 uniform samplerCube depthMap;
@@ -58,25 +85,23 @@ uniform int rendererMode; // 0 = Phong, 1 = PBR
 uniform vec3 probeGridMin;
 uniform vec3 probeGridMax;
 uniform vec3 probeGridSize;
+uniform vec3 probeGridSpacing;
 
-float ShadowCalculation(vec3 fragPos)
+float ShadowCalculation(vec3 fragPos, vec3 surfaceNormal)
 {
-    vec3 lightPos = light.position;
-    // get vector between fragment position and light position
-    vec3 fragToLight = fragPos - lightPos;
-    // ise the fragment to light vector to sample from the depth map    
-    float closestDepth = texture(depthMap, fragToLight).r;
-    // it is currently in linear range between [0,1], let's re-transform it back to original depth value
-    closestDepth *= far_plane;
-    // now get current linear depth as the length between the fragment and light position
-    float currentDepth = length(fragToLight);
-    // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
-    // display closestDepth as debug (to visualize depth cubemap)
-    // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
-    
-    return shadow;
+    vec3 lightToFragment = fragPos - light.position;
+    float currentDepth = length(lightToFragment);
+    if(currentDepth <= 1.0e-6)
+        return 0.0;
+
+    float closestDepth = texture(depthMap, lightToFragment).r * far_plane;
+    vec3 fragmentToLight = -lightToFragment / currentDepth;
+    float normalIncidence = max(dot(normalize(surfaceNormal), fragmentToLight), 0.0);
+    // 一个 cubemap texel 在距离 d 处约覆盖 d * tan(90° / resolution)；这里使用
+    // conservative 2-texel footprint，并随 grazing angle 增加，替代固定 world-space bias。
+    float texelFootprint = currentDepth * 0.0007670;
+    float bias = max(1.0e-4, texelFootprint * (1.0 + 2.0 * (1.0 - normalIncidence)));
+    return currentDepth - bias > closestDepth ? 1.0 : 0.0;
 }
 
 float CalculateSphericalHarmonic(int l, int m, float x, float y, float z)
@@ -128,38 +153,30 @@ float CalculateSphericalHarmonic(int l, int m, float x, float y, float z)
 // ----------------------------------------------------------------------------
 float DistributionGGX(vec3 N, vec3 H, float roughness)
 {
-    float a = roughness*roughness;
-    float a2 = a*a;
+    float alpha = max(roughness * roughness, 1.0e-4);
+    float alphaSquared = alpha * alpha;
     float NdotH = max(dot(N, H), 0.0);
-    float NdotH2 = NdotH*NdotH;
-
-    float nom   = a2;
-    float denom = (NdotH2 * (a2 - 1.0) + 1.0);
-    denom = PI * denom * denom;
-
-    return nom / denom;
+    float NdotH2 = NdotH * NdotH;
+    float denominatorBase = NdotH2 * (alphaSquared - 1.0) + 1.0;
+    return alphaSquared / max(PI * denominatorBase * denominatorBase, 1.0e-8);
 }
 // ----------------------------------------------------------------------------
-float GeometrySchlickGGX(float NdotV, float roughness)
+float SmithGGXMasking(float NdotDirection, float alphaSquared)
 {
-
-    float r = (roughness + 1.0);
-    float k = (r*r) / 8.0;
-
-    float nom   = NdotV;
-    float denom = NdotV * (1.0 - k) + k;
-
-    return nom / denom;
+    if(NdotDirection <= 0.0)
+        return 0.0;
+    float NdotDirection2 = NdotDirection * NdotDirection;
+    float root = sqrt(alphaSquared + (1.0 - alphaSquared) * NdotDirection2);
+    return 2.0 * NdotDirection / max(NdotDirection + root, 1.0e-8);
 }
 // ----------------------------------------------------------------------------
 float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
 {
+    float alpha = max(roughness * roughness, 1.0e-4);
+    float alphaSquared = alpha * alpha;
     float NdotV = max(dot(N, V), 0.0);
     float NdotL = max(dot(N, L), 0.0);
-    float ggx2 = GeometrySchlickGGX(NdotV, roughness);
-    float ggx1 = GeometrySchlickGGX(NdotL, roughness);
-
-    return ggx1 * ggx2;
+    return SmithGGXMasking(NdotV, alphaSquared) * SmithGGXMasking(NdotL, alphaSquared);
 }
 // ----------------------------------------------------------------------------
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
@@ -189,7 +206,7 @@ void main()
             vec3 V = normalize(viewPos - FragPos);
             vec3 L = normalize(light.position - FragPos);
             float distance = length(light.position - FragPos);
-            float shadow = useShadow ? ShadowCalculation(FragPos) : 0.0;
+            float shadow = useShadow ? ShadowCalculation(FragPos, N) : 0.0;
 
             if(rendererMode == 0)
             {
@@ -207,56 +224,79 @@ void main()
             }
             else
             {
-                vec3 H = normalize(V + L);
+                vec3 halfVector = V + L;
+                float halfVectorLengthSquared = dot(halfVector, halfVector);
                 vec3 F0 = mix(vec3(dielectricF0FromIor(material.ior)), material.albedo, material.metallic);
-                vec3 radiance = light.color / (distance * distance);
-                float NDF = DistributionGGX(N, H, material.roughness);
-                float G = GeometrySmith(N, V, L, material.roughness);
-                vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-                vec3 numerator = NDF * G * F;
-                float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.001;
-                vec3 specular = numerator / denominator;
-                vec3 kD = (vec3(1.0) - F) * (1.0 - material.metallic);
+                vec3 radiance = light.color / max(distance * distance, 1.0e-8);
+                float NdotV = max(dot(N, V), 0.0);
                 float NdotL = max(dot(N, L), 0.0);
+                vec3 specular = vec3(0.0);
+                vec3 F = F0;
+                if(halfVectorLengthSquared > 1.0e-12 && NdotV > 0.0 && NdotL > 0.0)
+                {
+                    vec3 H = halfVector * inversesqrt(halfVectorLengthSquared);
+                    float NDF = DistributionGGX(N, H, material.roughness);
+                    float G = GeometrySmith(N, V, L, material.roughness);
+                    F = fresnelSchlick(clamp(dot(H, V), 0.0, 1.0), F0);
+                    float denominator = max(4.0 * NdotV * NdotL, 1.0e-8);
+                    specular = NDF * G * F / denominator;
+                }
+                vec3 kD = (vec3(1.0) - F) * (1.0 - material.metallic);
                 directResult += (1.0 - shadow) * (kD * material.albedo / PI + specular) * radiance * NdotL;
             }
         }
         
     if(show_indirectLight)
     {
+        vec3 sampleDir = normalize(Normal);
+        // 将 lookup 点沿 receiver normal 向 free space 偏移，降低 surface 背侧与 solid 内 Probe
+        // 参与 reconstruction 的概率；偏移量由各轴 Probe spacing 决定，不改变 radiance 能量。
+        vec3 queryPosition = FragPos + sampleDir * (0.15 * min(probeGridSpacing.x,
+            min(probeGridSpacing.y, probeGridSpacing.z)));
         vec3 normalizedGridPosition = clamp(
-            (FragPos - probeGridMin) / (probeGridMax - probeGridMin),
+            (queryPosition - probeGridMin) / (probeGridMax - probeGridMin),
             vec3(0.0), vec3(1.0));
         vec3 probeGridIndex = normalizedGridPosition * (probeGridSize - vec3(1.0));
-        // OpenGL normalized texture coordinates 指向 texel center，而不是 texture 边界。
-        TexCoord3D = (probeGridIndex + vec3(0.5)) / probeGridSize;
-        //-----------------------
-        // GLSL 3.30 要求 sampler array 使用 compile-time constant index。
-        // 先显式读取每个 RGBA coefficient block，再按 band count 解包。
-        UnpackCoefficientBlock(0,
-            texture(coeff3DMapr[0], TexCoord3D),
-            texture(coeff3DMapg[0], TexCoord3D),
-            texture(coeff3DMapb[0], TexCoord3D));
-        if(bands >= 3)
+        ivec3 baseIndex = ivec3(floor(probeGridIndex));
+        ivec3 maximumIndex = ivec3(probeGridSize) - ivec3(1);
+        baseIndex = clamp(baseIndex, ivec3(0), maximumIndex);
+        vec3 fraction = probeGridIndex - vec3(baseIndex);
+        if(baseIndex.x == maximumIndex.x) fraction.x = 0.0;
+        if(baseIndex.y == maximumIndex.y) fraction.y = 0.0;
+        if(baseIndex.z == maximumIndex.z) fraction.z = 0.0;
+
+        for(int coefficientIndex = 0; coefficientIndex < 16; ++coefficientIndex)
+            coeffs[coefficientIndex] = vec3(0.0);
+
+        float validWeight = 0.0;
+        for(int zOffset = 0; zOffset <= 1; ++zOffset)
         {
-            UnpackCoefficientBlock(4,
-                texture(coeff3DMapr[1], TexCoord3D),
-                texture(coeff3DMapg[1], TexCoord3D),
-                texture(coeff3DMapb[1], TexCoord3D));
-            UnpackCoefficientBlock(8,
-                texture(coeff3DMapr[2], TexCoord3D),
-                texture(coeff3DMapg[2], TexCoord3D),
-                texture(coeff3DMapb[2], TexCoord3D));
+            for(int yOffset = 0; yOffset <= 1; ++yOffset)
+            {
+                for(int xOffset = 0; xOffset <= 1; ++xOffset)
+                {
+                    ivec3 offset = ivec3(xOffset, yOffset, zOffset);
+                    ivec3 probeIndex = min(baseIndex + offset, maximumIndex);
+                    vec3 axisWeight = mix(vec3(1.0) - fraction, fraction, vec3(offset));
+                    float trilinearWeight = axisWeight.x * axisWeight.y * axisWeight.z;
+                    float validity = texelFetch(probeValidityMap, probeIndex, 0).r;
+                    float weight = trilinearWeight * validity;
+                    if(weight > 0.0)
+                    {
+                        AccumulateProbeCoefficients(probeIndex, weight);
+                        validWeight += weight;
+                    }
+                }
+            }
         }
-        if(bands == 4)
+        if(validWeight > 1.0e-6)
         {
-            UnpackCoefficientBlock(12,
-                texture(coeff3DMapr[3], TexCoord3D),
-                texture(coeff3DMapg[3], TexCoord3D),
-                texture(coeff3DMapb[3], TexCoord3D));
+            for(int coefficientIndex = 0; coefficientIndex < 16; ++coefficientIndex)
+                coeffs[coefficientIndex] /= validWeight;
         }
         //-----------------------
-        vec3 sampleDir = normalize(Normal);
+        // GLSL 3.30 要求 sampler array 使用 compile-time constant index；上面的 helper
+        // 对每个有效 corner 做 texelFetch，再用归一化后的 trilinear weights reconstruction。
         vec3 shColor=vec3(0.0);
         for (int l = 0; l < bands; l++)
 			for (int m = -l; m <= l; m++)

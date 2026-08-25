@@ -89,17 +89,51 @@ void testSH3ProjectionKeepsQuadraticBand()
 {
     Probe probe(glm::vec3(0.0f));
     setFibonacciRays(probe, 512);
-    probe.irradiances.clear();
-    for (const Ray& ray : probe.rays)
+    probe.surfels.clear();
+    probe.surfelRayIndices.clear();
+    for (std::size_t rayIndex = 0; rayIndex < probe.rays.size(); ++rayIndex)
     {
-        const float quadraticSignal = ray.direction.z * ray.direction.z;
-        probe.irradiances.push_back(glm::vec3(quadraticSignal));
+        const float quadraticSignal = probe.rays[rayIndex].direction.z
+            * probe.rays[rayIndex].direction.z;
+        probe.surfels.push_back(makeSurfel(glm::vec3(quadraticSignal)));
+        probe.surfelRayIndices.push_back(rayIndex);
     }
 
     glm::vec3* coefficients = ProjectIrradianceFunctionSH(probe, 3);
     check(std::fabs(coefficients[6].r) > 0.1f,
-        "SH3 应保留 l=2,m=0 coefficient，而不是退化为 SH2");
+        "SH3 analytic Lambert convolution 应保留 l=2,m=0 coefficient");
     delete[] coefficients;
+}
+
+void testDeterministicProbeDirections()
+{
+    Probe first(glm::vec3(0.0f));
+    Probe second(glm::vec3(2.0f, 1.0f, -3.0f));
+    check(first.rays.size() == 256 && second.rays.size() == first.rays.size(),
+        "默认 Probe 应使用固定数量的 low-discrepancy directions");
+    float maxDirectionError = 0.0f;
+    glm::vec3 sampleMean(0.0f);
+    for (std::size_t i = 0; i < first.rays.size(); ++i)
+    {
+        maxDirectionError = std::max(maxDirectionError,
+            glm::length(first.rays[i].direction - second.rays[i].direction));
+        sampleMean += first.rays[i].direction;
+    }
+    sampleMean /= static_cast<float>(first.rays.size());
+    check(maxDirectionError < 1.0e-7f,
+        "Probe directions 不应依赖 position、wall clock 或 global random state");
+    check(glm::length(sampleMean) < 1.0e-3f,
+        "Spherical Fibonacci sample first moment 应接近零");
+}
+
+void testAnalyticLambertBandFactors()
+{
+    check(std::fabs(LambertIrradianceBandFactor(0) - PI) < 1.0e-6f,
+        "Lambert l=0 convolution factor 应为 PI");
+    check(std::fabs(LambertIrradianceBandFactor(1) - 2.0f * PI / 3.0f) < 1.0e-6f,
+        "Lambert l=1 convolution factor 应为 2PI/3");
+    check(std::fabs(LambertIrradianceBandFactor(2) - PI / 4.0f) < 1.0e-6f,
+        "Lambert l=2 convolution factor 应为 PI/4");
 }
 
 void testDielectricF0UsesIor()
@@ -108,6 +142,22 @@ void testDielectricF0UsesIor()
         "IOR=1.5 的 dielectric normal-incidence Fresnel reflectance 应为 0.04");
     check(std::fabs(dielectricF0FromIor(1.0f)) < 1.0e-6f,
         "相同介质边界 IOR=1.0 时 Fresnel reflectance 应为 0");
+}
+
+void testExactSmithGGXIsFiniteAndSymmetric()
+{
+    const glm::vec3 normal(0.0f, 0.0f, 1.0f);
+    const glm::vec3 view = glm::normalize(glm::vec3(0.7f, 0.0f, 0.714f));
+    const glm::vec3 light = glm::normalize(glm::vec3(-0.4f, 0.3f, 0.866f));
+    const float forward = GeometrySmith(normal, view, light, 0.65f);
+    const float reverse = GeometrySmith(normal, light, view, 0.65f);
+    check(std::isfinite(forward) && forward >= 0.0f && forward <= 1.0f,
+        "exact GGX Smith masking-shadowing 应 finite 且位于 [0,1]");
+    check(std::fabs(forward - reverse) < 1.0e-7f,
+        "GGX Smith masking-shadowing 应满足 V/L reciprocity");
+    const glm::vec3 grazing = glm::normalize(glm::vec3(1.0f, 0.0f, 1.0e-7f));
+    check(std::isfinite(GeometrySmith(normal, grazing, light, 1.0f)),
+        "grazing angle 的 GGX Smith 计算不应产生 NaN/Inf");
 }
 
 Material makeMaterial()
@@ -164,6 +214,54 @@ void testCompactedSurfelKeepsRayMapping()
     delete[] coefficients;
 }
 
+void testSceneAccelerationMatchesBruteForce()
+{
+    Material material = makeMaterial();
+    std::vector<TrianglePlane> triangles;
+    triangles.push_back(TrianglePlane(
+        glm::vec3(2.0f, -2.0f, -2.0f),
+        glm::vec3(2.0f, 2.0f, -2.0f),
+        glm::vec3(2.0f, 0.0f, 2.0f),
+        glm::vec3(-1.0f, 0.0f, 0.0f),
+        material));
+    triangles.push_back(TrianglePlane(
+        glm::vec3(5.0f, -2.0f, -2.0f),
+        glm::vec3(5.0f, 2.0f, -2.0f),
+        glm::vec3(5.0f, 0.0f, 2.0f),
+        glm::vec3(-1.0f, 0.0f, 0.0f),
+        material));
+    SceneAcceleration acceleration(triangles);
+    Ray ray(glm::vec3(0.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+
+    glm::vec3 brutePosition;
+    float bruteDistance = 0.0f;
+    const TrianglePlane* bruteTriangle = nullptr;
+    for (const TrianglePlane& triangle : triangles)
+    {
+        glm::vec3 position;
+        float distance;
+        if (ray.linearIntersectTriangle(triangle, position, distance) == 0
+            && (bruteTriangle == nullptr || distance < bruteDistance))
+        {
+            bruteTriangle = &triangle;
+            brutePosition = position;
+            bruteDistance = distance;
+        }
+    }
+
+    SceneAcceleration::Hit acceleratedHit;
+    check(acceleration.nearestHit(ray, acceleratedHit),
+        "BVH nearest-hit 应命中测试 triangle");
+    check(bruteTriangle != nullptr
+        && std::fabs(acceleratedHit.distance - bruteDistance) < 1.0e-6f
+        && glm::length(acceleratedHit.position - brutePosition) < 1.0e-6f,
+        "BVH nearest-hit 应与 brute-force 结果一致");
+    check(!acceleration.anyHit(ray, 1.5f),
+        "BVH any-hit 不应报告 maximum distance 之外的 blocker");
+    check(acceleration.anyHit(ray, 2.5f),
+        "BVH any-hit 应报告 maximum distance 以内的 blocker");
+}
+
 void testOccludedPointLightHasNoEnergyLeak()
 {
     const bool previousProbeShadow = probe_useShadow;
@@ -205,8 +303,12 @@ int main()
     testConstantRadianceConvolution();
     testConvolutionMixesDirections();
     testSH3ProjectionKeepsQuadraticBand();
+    testDeterministicProbeDirections();
+    testAnalyticLambertBandFactors();
     testDielectricF0UsesIor();
+    testExactSmithGGXIsFiniteAndSymmetric();
     testCompactedSurfelKeepsRayMapping();
+    testSceneAccelerationMatchesBruteForce();
     testOccludedPointLightHasNoEnergyLeak();
 
     if (failures != 0)

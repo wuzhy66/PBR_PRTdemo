@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -77,11 +79,42 @@ int main()
         PrtRealtimeCapture::joinPath(outputRoot, "cases"), "case-existing");
     require(PrtRealtimeCapture::createDirectories(existingCase), "应能创建 existing case fixture");
     const std::vector<float> onePixel(3u, 0.0f);
-    require(!PrtRealtimeCapture::captureFrame(outputRoot, "case-existing", state, 1, 1, onePixel),
-        "existing case directory 必须在 GPU readback 前被拒绝");
+    require(!PrtRealtimeCapture::captureFrame(outputRoot, "case-existing", state, 1, 1,
+        onePixel, onePixel), "existing case directory 必须在 export 前被拒绝");
+
+    require(PrtRealtimeCapture::linearHdrToSrgb8(0.0f) == 0,
+        "linear HDR 0 应编码为 sRGB8 0");
+    require(PrtRealtimeCapture::linearHdrToSrgb8(1.0f) == 188,
+        "linear HDR 1 经 Reinhard(0.5) 与 exact sRGB 应 round 为 188");
+    require(PrtRealtimeCapture::linearHdrToSrgb8(3.0f) == 225,
+        "linear HDR 3 经 Reinhard(0.75) 与 exact sRGB 应 round 为 225");
+
+    const std::string validCase = "case-valid";
+    const std::vector<float> combinedPixel = { 0.0f, 1.0f, 3.0f };
+    require(PrtRealtimeCapture::captureFrame(outputRoot, validCase, state, 1, 1,
+        combinedPixel, onePixel), "dedicated linear buffers 应能完成三文件 export");
+    const std::string validDirectory = PrtRealtimeCapture::joinPath(
+        PrtRealtimeCapture::joinPath(outputRoot, "cases"), validCase);
+    std::ifstream png(PrtRealtimeCapture::joinPath(validDirectory, "realtime.png").c_str(),
+        std::ios::binary);
+    std::vector<unsigned char> pngBytes((std::istreambuf_iterator<char>(png)),
+        std::istreambuf_iterator<char>());
+    require(pngBytes.size() > 24 && pngBytes[24] == 8 && pngBytes[25] == 2,
+        "realtime.png 应为 RGB8 PNG");
+
+    const std::string invalidCase = "case-nonfinite";
+    std::vector<float> nonFinite = onePixel;
+    nonFinite[0] = std::numeric_limits<float>::quiet_NaN();
+    require(!PrtRealtimeCapture::captureFrame(outputRoot, invalidCase, state, 1, 1,
+        nonFinite, onePixel), "non-finite linear buffer 必须使 export 失败");
+    require(!PrtRealtimeCapture::directoryExists(PrtRealtimeCapture::joinPath(
+        PrtRealtimeCapture::joinPath(outputRoot, "cases"), invalidCase)),
+        "export 失败后不得留下 partial case directory");
 
     input.close();
+    png.close();
     std::remove(path.c_str());
+    PrtRealtimeCapture::cleanupCaptureDirectory(validDirectory);
 #ifdef _WIN32
     _rmdir(existingCase.c_str());
     _rmdir(PrtRealtimeCapture::joinPath(outputRoot, "cases").c_str());

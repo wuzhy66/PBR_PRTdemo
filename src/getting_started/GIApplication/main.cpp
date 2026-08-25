@@ -40,6 +40,7 @@ void scroll_callback(GLFWwindow* window, double xoffset, double yoffset);
 void processInput(GLFWwindow *window);
 unsigned int loadTexture(const char* path);
 unsigned int generateTexture3D(std::vector<glm::vec3*>& all_coeffs, int coeffs_offset, int coefficientCount, int width, int height, int depth, char type);
+unsigned int generateProbeValidityTexture(const std::vector<Probe>& probes, int width, int height, int depth);
 void refreshCoefficientTextures(std::vector<glm::vec3*>& all_coeffs, int coefficientCount, int width, int height, int depth, unsigned int coefficientMaps[3][4]);
 void releaseCoefficientTextures(unsigned int coefficientMaps[3][4]);
 void releaseCoefficientArrays(std::vector<glm::vec3*>& coefficients);
@@ -92,6 +93,7 @@ bool Key2Pressed = false;
 bool snapshotKeyPressed = false;
 bool testCaseCaptureRequested = false;
 bool realtimeFrameCaptureRequested = false;
+std::vector<float> realtimeCombinedLinear;
 std::vector<float> realtimeIndirectLinear;
 PrtRenderDoc::CaptureController renderDocCapture;
 void actionKeyPressed(glm::vec3& lightPos, Light& light);
@@ -147,8 +149,10 @@ int main(int argc, char* argv[])
     int captureRealtimeOnceFrames = 0;
     // configure global opengl state 
     // -----------------------------
-    glEnable(GL_DEPTH_TEST); 
+    glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);
+    if (captureRealtimeOnce)
+        glDisable(GL_DITHER);
     // glCullFace(GL_FRONT);
 
     // build and compile our shader zprogram
@@ -210,17 +214,27 @@ int main(int argc, char* argv[])
     }
 
     unsigned int realtimeLinearFBO = 0;
-    unsigned int realtimeLinearTexture = 0;
+    unsigned int realtimeCombinedLinearTexture = 0;
+    unsigned int realtimeIndirectLinearTexture = 0;
     glGenFramebuffers(1, &realtimeLinearFBO);
     glBindFramebuffer(GL_FRAMEBUFFER, realtimeLinearFBO);
-    glGenTextures(1, &realtimeLinearTexture);
-    glBindTexture(GL_TEXTURE_2D, realtimeLinearTexture);
+    glGenTextures(1, &realtimeCombinedLinearTexture);
+    glBindTexture(GL_TEXTURE_2D, realtimeCombinedLinearTexture);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, SCR_WIDTH, SCR_HEIGHT, 0, GL_RGB, GL_FLOAT, NULL);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, realtimeLinearTexture, 0);
-    PrtGlDebug::labelObject(GL_FRAMEBUFFER, realtimeLinearFBO, "Realtime Export Indirect Resolve FBO");
-    PrtGlDebug::labelObject(GL_TEXTURE, realtimeLinearTexture, "Realtime Export Indirect Linear HDR");
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, realtimeCombinedLinearTexture, 0);
+    glGenTextures(1, &realtimeIndirectLinearTexture);
+    glBindTexture(GL_TEXTURE_2D, realtimeIndirectLinearTexture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, SCR_WIDTH, SCR_HEIGHT, 0, GL_RGB, GL_FLOAT, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, realtimeIndirectLinearTexture, 0);
+    const GLenum realtimeDrawBuffer = GL_COLOR_ATTACHMENT0;
+    glDrawBuffers(1, &realtimeDrawBuffer);
+    PrtGlDebug::labelObject(GL_FRAMEBUFFER, realtimeLinearFBO, "Realtime Export Linear Resolve FBO");
+    PrtGlDebug::labelObject(GL_TEXTURE, realtimeCombinedLinearTexture, "Realtime Export Combined Linear HDR");
+    PrtGlDebug::labelObject(GL_TEXTURE, realtimeIndirectLinearTexture, "Realtime Export Indirect Linear HDR");
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
     {
         std::cerr << "Realtime capture: RGB32F framebuffer incomplete.\n";
@@ -235,8 +249,9 @@ int main(int argc, char* argv[])
     ssaaResolveShader.use();
     ssaaResolveShader.setInt("sourceImage", 13);
     const auto resolveSsaa = [&](unsigned int sourceTexture, unsigned int targetFramebuffer,
-        bool applyDisplayTransform) {
+        GLenum targetBuffer, bool applyDisplayTransform) {
         glBindFramebuffer(GL_FRAMEBUFFER, targetFramebuffer);
+        glDrawBuffer(targetBuffer);
         glViewport(0, 0, SCR_WIDTH, SCR_HEIGHT);
         glDisable(GL_DEPTH_TEST);
         ssaaResolveShader.use();
@@ -406,8 +421,25 @@ int main(int argc, char* argv[])
     width /= height;
     height /= depth;
     
-    std::vector<Probe> probes = GenerateProbes(probePositions, trianglePlanes, light);
-    improve_probesInCubes(probes, cube_num, cubePositions, trianglePlanes, wall_num, light);
+    SceneAcceleration sceneAcceleration(trianglePlanes);
+    std::vector<Probe> probes = GenerateProbes(
+        probePositions, trianglePlanes, light, &sceneAcceleration);
+    const float probeSolidEpsilon = 1.0e-4f;
+    for (Probe& probe : probes)
+    {
+        for (int cubeIndex = 0; cubeIndex < cube_num; ++cubeIndex)
+        {
+            const glm::vec3 localPosition = glm::abs(probe.position - cubePositions[cubeIndex]);
+            if (localPosition.x < 1.0f - probeSolidEpsilon
+                && localPosition.y < 1.0f - probeSolidEpsilon
+                && localPosition.z < 1.0f - probeSolidEpsilon)
+            {
+                // 固定 scene 中位于 closed solid 内部的 Probe 没有可用的 free-space transport。
+                probe.valid = false;
+                break;
+            }
+        }
+    }
 
     const glm::vec3 probeGridMin = probePositions.front();
     const glm::vec3 probeGridMax = probePositions.back();
@@ -421,7 +453,9 @@ int main(int argc, char* argv[])
     }
 
     unsigned int coefficientMaps[3][4] = {};
-    
+    unsigned int probeValidityMap = generateProbeValidityTexture(probes, width, height, depth);
+    PrtGlDebug::labelObject(GL_TEXTURE, probeValidityMap, "Probe Validity 3D Texture");
+
     unsigned int VAOs[2], VBOs[2];
     glGenVertexArrays(2, VAOs);
     glGenBuffers(2, VBOs);
@@ -473,7 +507,9 @@ int main(int argc, char* argv[])
     refreshCoefficientTextures(all_coeffs, bands * bands, width, height, depth, coefficientMaps);
 
     glActiveTexture(GL_TEXTURE12);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, depthCubemap); 
+    glBindTexture(GL_TEXTURE_CUBE_MAP, depthCubemap);
+    glActiveTexture(GL_TEXTURE13);
+    glBindTexture(GL_TEXTURE_3D, probeValidityMap);
     lightingShader.use();
     setRendererUniforms(lightingShader);
     //-------------------------------------------
@@ -484,10 +520,12 @@ int main(int argc, char* argv[])
         lightingShader.setInt("coeff3DMapb[" + std::to_string(i) + "]", i + 8);
     }
     lightingShader.setInt("depthMap", 12);
+    lightingShader.setInt("probeValidityMap", 13);
     lightingShader.setInt("bands", bands);
     lightingShader.setVec3("probeGridMin", probeGridMin);
     lightingShader.setVec3("probeGridMax", probeGridMax);
     lightingShader.setVec3("probeGridSize", probeGridSize);
+    lightingShader.setVec3("probeGridSpacing", (probeGridMax - probeGridMin) / (probeGridSize - glm::vec3(1.0f)));
     //-------------------------------------------
     CubeShader.use();
     setRendererUniforms(CubeShader);
@@ -500,10 +538,12 @@ int main(int argc, char* argv[])
     }
     
     CubeShader.setInt("depthMap", 12);
+    CubeShader.setInt("probeValidityMap", 13);
     CubeShader.setInt("bands", bands);
     CubeShader.setVec3("probeGridMin", probeGridMin);
     CubeShader.setVec3("probeGridMax", probeGridMax);
     CubeShader.setVec3("probeGridSize", probeGridSize);
+    CubeShader.setVec3("probeGridSpacing", (probeGridMax - probeGridMin) / (probeGridSize - glm::vec3(1.0f)));
     //-------------------------------------------
     //CubeShader.setVec3fv("coeffs", bands* bands, all_coeffs[3]);
     //CubeShader.setVec3("probePos", probes[3].position);
@@ -520,7 +560,6 @@ int main(int argc, char* argv[])
     PrtTiming::FrameStatistics frameStatistics(PERFORMANCE_REPORT_FRAMES);
 
     int probe_compute_offset = 0;
-    std::vector<glm::vec3*> partial_coeffs;
     while (!glfwWindowShouldClose(window))
     {
         const PrtTiming::FrameLimiter::Clock::time_point frameStart =
@@ -557,8 +596,19 @@ int main(int argc, char* argv[])
         //shadow----------------------------------------------------------------------------------------------------------------------------
         // 0. create depth cubemap transformation matrices
         // -----------------------------------------------
-        float near_plane = 1.0f;
-        float far_plane = 25.0f;
+        const float near_plane = 0.01f;
+        const glm::vec3 sceneBoundsMin(-10.1f, -0.1f, -10.1f);
+        const glm::vec3 sceneBoundsMax(10.1f, 10.1f, 10.1f);
+        float far_plane = 0.0f;
+        for (int cornerIndex = 0; cornerIndex < 8; ++cornerIndex)
+        {
+            const glm::vec3 corner(
+                (cornerIndex & 1) != 0 ? sceneBoundsMax.x : sceneBoundsMin.x,
+                (cornerIndex & 2) != 0 ? sceneBoundsMax.y : sceneBoundsMin.y,
+                (cornerIndex & 4) != 0 ? sceneBoundsMax.z : sceneBoundsMin.z);
+            far_plane = max(far_plane, glm::length(corner - lightPos));
+        }
+        far_plane += 0.1f;
         glm::mat4 shadowProj = glm::perspective(glm::radians(90.0f), (float)SHADOW_WIDTH / (float)SHADOW_HEIGHT, near_plane, far_plane);
         std::vector<glm::mat4> shadowTransforms;
         shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f)));
@@ -603,6 +653,28 @@ int main(int argc, char* argv[])
         // end renderScene(simpleDepthShader)----------------------
         PrtGlDebug::popGroup();
 
+        const bool probeLightingChanged = dynamic || probe_useShadow != probe_lastUseShadow
+            || rightKeyPressed || leftKeyPressed || forwardKeyPressed || backKeyPressed
+            || intensityIncreaseKeyPressed || intensityDecreaseKeyPressed;
+        if (bands != lastbands || probeLightingChanged)
+        {
+            // 在任何 evaluated geometry draw 之前完成整代更新，使 walls/cubes 使用同一套 light state。
+            // static hit records 已缓存于 Surfels，更新只重算 source shading 与 coefficients。
+            probe_compute_offset = 1;
+            std::vector<glm::vec3*> nextCoefficients;
+            nextCoefficients.reserve(probes.size());
+            for (Probe& probe : probes)
+            {
+                for (Surfel& surfel : probe.surfels)
+                    surfel.SetColor(light, trianglePlanes, &sceneAcceleration);
+                nextCoefficients.push_back(ProjectIrradianceFunctionSH(probe, bands));
+            }
+            releaseCoefficientArrays(all_coeffs);
+            all_coeffs.swap(nextCoefficients);
+            refreshCoefficientTextures(all_coeffs, bands * bands, width, height, depth, coefficientMaps);
+            probe_compute_offset = 0;
+        }
+
         PrtGlDebug::pushGroup("Scene Shading / PBR + PRT GI / 2x2 SSAA Linear HDR");
         glBindFramebuffer(GL_FRAMEBUFFER, sceneLinearFBO);
          
@@ -621,6 +693,7 @@ int main(int argc, char* argv[])
         glm::mat4 view = camera.GetViewMatrix();
         lightingShader.setMat4("projection", projection);
         lightingShader.setMat4("view", view);
+        lightingShader.setInt("bands", bands);
         lightingShader.setInt("useShadow", useShadow); // enable/disable shadows by pressing 'SPACE'
         lightingShader.setFloat("far_plane", far_plane);
         lightingShader.setBool("show_directLight", show_directLight);
@@ -643,61 +716,6 @@ int main(int argc, char* argv[])
             glDrawArrays(GL_TRIANGLES, 0, 36);
         }
         //----------------------------------------------------------------------------------------
-        if (bands != lastbands)
-        {
-            // band 改变时旧 partial generation 的数组长度与新 band 不一致，必须整体丢弃。
-            releaseCoefficientArrays(partial_coeffs);
-            probe_compute_offset = 0;
-            lightingShader.use();
-            lightingShader.setInt("bands", bands);
-            CubeShader.use();
-            CubeShader.setInt("bands", bands);
-            releaseCoefficientArrays(all_coeffs);
-            for (auto& probe : probes)
-            {
-                for (int i = 0; i < probe.surfels.size(); i++)
-                {
-                    probe.surfels[i].SetColor(light, trianglePlanes);
-                }
-                probe.CalculateIrradiance();//
-                glm::vec3* coeffs = ProjectIrradianceFunctionSH(probe, bands);
-                //glm::vec3* coeffs = ProjectRadianceFunctionSH(probe, bands);
-                all_coeffs.push_back(coeffs);
-            }
-            refreshCoefficientTextures(all_coeffs, bands * bands, width, height, depth, coefficientMaps);
-        }
-        else if (probe_compute_offset != 0||dynamic/*|| (useShadow != lastUseShadow)*/||(probe_useShadow != probe_lastUseShadow)||
-            rightKeyPressed || leftKeyPressed || forwardKeyPressed || backKeyPressed
-            || intensityIncreaseKeyPressed || intensityDecreaseKeyPressed)
-        {
-            // shadow policy 改变后，不能把改变前后的 Probe coefficients 拼成同一个 generation。
-            if (probe_compute_offset != 0 && probe_useShadow != probe_lastUseShadow)
-            {
-                releaseCoefficientArrays(partial_coeffs);
-                probe_compute_offset = 0;
-            }
-            int step_length = 100;
-            //all_coeffs.clear();
-            for (int count=0; (count<step_length)&&(probe_compute_offset<probes.size()); count++, probe_compute_offset++)
-            {
-                for (int i = 0; i < probes[probe_compute_offset].surfels.size(); i++)
-                {
-                    probes[probe_compute_offset].surfels[i].SetColor(light, trianglePlanes);
-                }
-                probes[probe_compute_offset].CalculateIrradiance();//
-                glm::vec3* coeffs = ProjectIrradianceFunctionSH(probes[probe_compute_offset], bands);
-                //glm::vec3* coeffs = ProjectRadianceFunctionSH(probes[probe_compute_offset], bands);
-                //all_coeffs.push_back(coeffs);
-                partial_coeffs.push_back(coeffs);
-            }
-            if (probe_compute_offset == probes.size())
-            {
-                releaseCoefficientArrays(all_coeffs);
-                all_coeffs.swap(partial_coeffs);
-                probe_compute_offset = 0;
-                refreshCoefficientTextures(all_coeffs, bands * bands, width, height, depth, coefficientMaps);
-            }
-        }
         //////////////////////////////////////////////////////////////////////////////////////////////
         CubeShader.use();
         setRendererUniforms(CubeShader);
@@ -706,6 +724,7 @@ int main(int argc, char* argv[])
 
         CubeShader.setMat4("projection", projection);
         CubeShader.setMat4("view", view);
+        CubeShader.setInt("bands", bands);
         CubeShader.setInt("useShadow", useShadow); // enable/disable shadows by pressing 'SPACE'
         CubeShader.setFloat("far_plane", far_plane);
         CubeShader.setBool("show_directLight", show_directLight);
@@ -737,11 +756,15 @@ int main(int argc, char* argv[])
         if (realtimeFrameCaptureRequested && captureFrameStable)
         {
             PrtGlDebug::pushGroup("Realtime Frame Export / Resolve + GPU Readback");
-            resolveSsaa(sceneCombinedTexture, 0, true);
-            resolveSsaa(sceneIndirectTexture, realtimeLinearFBO, false);
+            resolveSsaa(sceneCombinedTexture, realtimeLinearFBO, GL_COLOR_ATTACHMENT0, false);
+            resolveSsaa(sceneIndirectTexture, realtimeLinearFBO, GL_COLOR_ATTACHMENT1, false);
+            realtimeCombinedLinear.resize(static_cast<std::size_t>(SCR_WIDTH) * SCR_HEIGHT * 3u);
             realtimeIndirectLinear.resize(static_cast<std::size_t>(SCR_WIDTH) * SCR_HEIGHT * 3u);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, realtimeLinearFBO);
             glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glReadPixels(0, 0, SCR_WIDTH, SCR_HEIGHT, GL_RGB, GL_FLOAT, &realtimeCombinedLinear[0]);
+            glReadBuffer(GL_COLOR_ATTACHMENT1);
             glReadPixels(0, 0, SCR_WIDTH, SCR_HEIGHT, GL_RGB, GL_FLOAT, &realtimeIndirectLinear[0]);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             if (!captureRealtimeFrame())
@@ -771,7 +794,7 @@ int main(int argc, char* argv[])
         PrtGlDebug::popGroup();
 
         PrtGlDebug::pushGroup("Present / Deterministic 2x2 SSAA Resolve + Tone Mapping");
-        resolveSsaa(sceneCombinedTexture, 0, true);
+        resolveSsaa(sceneCombinedTexture, 0, GL_BACK, true);
         PrtGlDebug::popGroup();
         //glBindVertexArray(lightCubeVAO);
         //glDrawArrays(GL_TRIANGLES, 0, 36);
@@ -820,10 +843,11 @@ int main(int argc, char* argv[])
     glDeleteTextures(1, &sceneCombinedTexture);
     glDeleteTextures(1, &sceneIndirectTexture);
     glDeleteFramebuffers(1, &sceneLinearFBO);
-    glDeleteTextures(1, &realtimeLinearTexture);
+    glDeleteTextures(1, &realtimeCombinedLinearTexture);
+    glDeleteTextures(1, &realtimeIndirectLinearTexture);
     glDeleteFramebuffers(1, &realtimeLinearFBO);
+    glDeleteTextures(1, &probeValidityMap);
     releaseCoefficientTextures(coefficientMaps);
-    releaseCoefficientArrays(partial_coeffs);
     releaseCoefficientArrays(all_coeffs);
 
     // glfw: terminate, clearing all previously allocated GLFW resources.
@@ -1390,7 +1414,7 @@ bool captureRealtimeFrame()
         return false;
     }
     return PrtRealtimeCapture::captureFrame(outputRoot, caseId, currentCaptureState(),
-        SCR_WIDTH, SCR_HEIGHT, realtimeIndirectLinear);
+        SCR_WIDTH, SCR_HEIGHT, realtimeCombinedLinear, realtimeIndirectLinear);
 }
 
 void actionKeyPressed(glm::vec3& lightPos, Light& light)
@@ -1571,6 +1595,26 @@ unsigned int generateTexture3D(std::vector<glm::vec3*>& all_coeffs, int coeffs_o
     return textureID;
 }
 
+unsigned int generateProbeValidityTexture(const std::vector<Probe>& probes, int width, int height, int depth)
+{
+    std::vector<float> validity(static_cast<size_t>(width * height * depth), 0.0f);
+    for (size_t i = 0; i < validity.size() && i < probes.size(); ++i)
+        validity[i] = probes[i].valid ? 1.0f : 0.0f;
+
+    unsigned int textureID;
+    glGenTextures(1, &textureID);
+    glBindTexture(GL_TEXTURE_3D, textureID);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_R32F, width, height, depth, 0,
+        GL_RED, GL_FLOAT, validity.data());
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    // Validity 由 shader 对相邻 8 个 Probe 单独读取，不能在 texture filtering 中提前平均。
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    return textureID;
+}
+
 void refreshCoefficientTextures(std::vector<glm::vec3*>& all_coeffs, int coefficientCount, int width, int height, int depth, unsigned int coefficientMaps[3][4])
 {
     const int textureGroupCount = (coefficientCount + 3) / 4;
@@ -1741,9 +1785,6 @@ void renderSphere()
                 data.push_back(normals[i].z);
             }
         }
-
-        std::reverse(indices.begin(), indices.end());
-        std::reverse(data.begin(), data.end());
 
         glBindVertexArray(sphereVAO);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);

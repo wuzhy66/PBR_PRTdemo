@@ -4,7 +4,7 @@
 #include <iostream>
 #include <algorithm>
 #include <cmath>
-#include <ctime>
+#include <limits>
 using namespace std;
 const float PI = 3.1415926535f;
 extern bool probe_useShadow;
@@ -19,38 +19,30 @@ enum class RendererMode
 // ----------------------------------------------------------------------------
 float DistributionGGX(glm::vec3 N, glm::vec3 H, float roughness)
 {
-	float a = roughness * roughness;
-	float a2 = a * a;
-	float NdotH = max(glm::dot(N, H), 0.0f);
-	float NdotH2 = NdotH * NdotH;
-
-	float nom = a2;
-	float denom = (NdotH2 * (a2 - 1.0f) + 1.0f);
-	denom = PI * denom * denom;
-
-	return nom / denom;
+	const float alpha = max(roughness * roughness, 1.0e-4f);
+	const float alphaSquared = alpha * alpha;
+	const float NdotH = max(glm::dot(N, H), 0.0f);
+	const float NdotH2 = NdotH * NdotH;
+	const float denominatorBase = NdotH2 * (alphaSquared - 1.0f) + 1.0f;
+	return alphaSquared / max(PI * denominatorBase * denominatorBase, 1.0e-8f);
 }
 // ----------------------------------------------------------------------------
-float GeometrySchlickGGX(float NdotV, float roughness)
+float SmithGGXMasking(float NdotDirection, float alphaSquared)
 {
-
-	float r = (roughness + 1.0f);
-	float k = (r * r) / 8.0f;
-
-	float nom = NdotV;
-	float denom = NdotV * (1.0f - k) + k;
-
-	return nom / denom;
+	if (NdotDirection <= 0.0f)
+		return 0.0f;
+	const float NdotDirection2 = NdotDirection * NdotDirection;
+	const float root = sqrt(alphaSquared + (1.0f - alphaSquared) * NdotDirection2);
+	return 2.0f * NdotDirection / max(NdotDirection + root, 1.0e-8f);
 }
 // ----------------------------------------------------------------------------
 float GeometrySmith(glm::vec3 N, glm::vec3 V, glm::vec3 L, float roughness)
 {
-	float NdotV = max(glm::dot(N, V), 0.0f);
-	float NdotL = max(glm::dot(N, L), 0.0f);
-	float ggx2 = GeometrySchlickGGX(NdotV, roughness);
-	float ggx1 = GeometrySchlickGGX(NdotL, roughness);
-
-	return ggx1 * ggx2;
+	const float alpha = max(roughness * roughness, 1.0e-4f);
+	const float alphaSquared = alpha * alpha;
+	const float NdotV = max(glm::dot(N, V), 0.0f);
+	const float NdotL = max(glm::dot(N, L), 0.0f);
+	return SmithGGXMasking(NdotV, alphaSquared) * SmithGGXMasking(NdotL, alphaSquared);
 }
 // ----------------------------------------------------------------------------
 glm::vec3 fresnelSchlick(float cosTheta, glm::vec3 F0)
@@ -116,7 +108,11 @@ public:
 		:v0(vertex0), v1(vertex1), v2(vertex2), normal(norm), material(plane_material) {}
 };
 
-glm::vec3 getFragColor(glm::vec3& FragPos, glm::vec3& viewPos, glm::vec3& Normal, Material& material, Light& light, std::vector<TrianglePlane>& triangleplanes);
+class SceneAcceleration;
+
+glm::vec3 getFragColor(glm::vec3& FragPos, glm::vec3& viewPos, glm::vec3& Normal,
+	Material& material, Light& light, std::vector<TrianglePlane>& triangleplanes,
+	const SceneAcceleration* acceleration = nullptr);
 
 class Ray
 {
@@ -134,11 +130,11 @@ public:
 	{
 
 	}
-	int linearIntersectTriangle(TrianglePlane& trianglePlane, glm::vec3& intersection, float& t) const
+	int linearIntersectTriangle(const TrianglePlane& trianglePlane, glm::vec3& intersection, float& t) const
 	{
-		glm::vec3& v0 = trianglePlane.v0;
-		glm::vec3& v1 = trianglePlane.v1;
-		glm::vec3& v2 = trianglePlane.v2;
+		const glm::vec3& v0 = trianglePlane.v0;
+		const glm::vec3& v1 = trianglePlane.v1;
+		const glm::vec3& v2 = trianglePlane.v2;
 
 		float u, v, det;
 		glm::vec3 K,M,T;
@@ -165,7 +161,7 @@ public:
 		intersection = Q;
 		return 0;//intersecting
 	}
-	int linearIntersectTriangle(TrianglePlane& trianglePlane) const
+	int linearIntersectTriangle(const TrianglePlane& trianglePlane) const
 	{
 		glm::vec3 intersection;
 		float t;
@@ -173,7 +169,252 @@ public:
 	}
 };
 
-glm::vec3 getFragColor(glm::vec3& FragPos,glm::vec3& viewPos, glm::vec3& Normal, Material& material, Light& light, std::vector<TrianglePlane>& trianglePlanes)
+class SceneAcceleration
+{
+public:
+	static const size_t TraversalStackCapacity = 128;
+
+	struct Hit
+	{
+		const TrianglePlane* triangle;
+		glm::vec3 position;
+		float distance;
+		Hit() : triangle(nullptr), position(0.0f), distance(0.0f) {}
+	};
+
+	SceneAcceleration() : triangles(nullptr) {}
+	explicit SceneAcceleration(const std::vector<TrianglePlane>& sceneTriangles)
+	{
+		build(sceneTriangles);
+	}
+
+	void build(const std::vector<TrianglePlane>& sceneTriangles)
+	{
+		triangles = &sceneTriangles;
+		indices.resize(sceneTriangles.size());
+		for (size_t i = 0; i < indices.size(); ++i)
+			indices[i] = i;
+		nodes.clear();
+		if (!indices.empty())
+			buildNode(0, indices.size());
+	}
+
+	bool nearestHit(const Ray& ray, Hit& hit) const
+	{
+		if (nodes.empty() || triangles == nullptr)
+			return false;
+		float nearestDistance = std::numeric_limits<float>::max();
+		const TrianglePlane* nearestTriangle = nullptr;
+		glm::vec3 nearestPosition(0.0f);
+		int stack[TraversalStackCapacity];
+		size_t stackSize = 1;
+		stack[0] = 0;
+		while (stackSize != 0)
+		{
+			const int nodeIndex = stack[--stackSize];
+			const Node& node = nodes[nodeIndex];
+			float nodeDistance;
+			if (!intersectBounds(ray, node.boundsMin, node.boundsMax, nearestDistance, nodeDistance))
+				continue;
+			if (node.left < 0)
+			{
+				for (size_t i = node.begin; i < node.end; ++i)
+				{
+					const TrianglePlane& triangle = (*triangles)[indices[i]];
+					glm::vec3 position;
+					float distance;
+					if (ray.linearIntersectTriangle(triangle, position, distance) == 0
+						&& distance < nearestDistance)
+					{
+						nearestDistance = distance;
+						nearestTriangle = &triangle;
+						nearestPosition = position;
+					}
+				}
+			}
+			else
+			{
+				float leftDistance = 0.0f, rightDistance = 0.0f;
+				const bool hitLeft = intersectBounds(ray, nodes[node.left].boundsMin,
+					nodes[node.left].boundsMax, nearestDistance, leftDistance);
+				const bool hitRight = intersectBounds(ray, nodes[node.right].boundsMin,
+					nodes[node.right].boundsMax, nearestDistance, rightDistance);
+				if (hitLeft && hitRight)
+				{
+					const int nearChild = leftDistance <= rightDistance ? node.left : node.right;
+					const int farChild = leftDistance <= rightDistance ? node.right : node.left;
+					if (stackSize + 2 > TraversalStackCapacity)
+						return nearestTriangle != nullptr;
+					stack[stackSize++] = farChild;
+					stack[stackSize++] = nearChild;
+				}
+				else if (hitLeft)
+				{
+					if (stackSize == TraversalStackCapacity)
+						return nearestTriangle != nullptr;
+					stack[stackSize++] = node.left;
+				}
+				else if (hitRight)
+				{
+					if (stackSize == TraversalStackCapacity)
+						return nearestTriangle != nullptr;
+					stack[stackSize++] = node.right;
+				}
+			}
+		}
+		if (nearestTriangle == nullptr)
+			return false;
+		hit.triangle = nearestTriangle;
+		hit.position = nearestPosition;
+		hit.distance = nearestDistance;
+		return true;
+	}
+
+	bool anyHit(const Ray& ray, float maximumDistance) const
+	{
+		if (nodes.empty() || triangles == nullptr || maximumDistance <= 0.0f)
+			return false;
+		int stack[TraversalStackCapacity];
+		size_t stackSize = 1;
+		stack[0] = 0;
+		while (stackSize != 0)
+		{
+			const int nodeIndex = stack[--stackSize];
+			const Node& node = nodes[nodeIndex];
+			float nodeDistance;
+			if (!intersectBounds(ray, node.boundsMin, node.boundsMax, maximumDistance, nodeDistance))
+				continue;
+			if (node.left < 0)
+			{
+				for (size_t i = node.begin; i < node.end; ++i)
+				{
+					const TrianglePlane& triangle = (*triangles)[indices[i]];
+					glm::vec3 position;
+					float distance;
+					if (ray.linearIntersectTriangle(triangle, position, distance) == 0
+						&& distance < maximumDistance)
+						return true;
+				}
+			}
+			else
+			{
+				if (stackSize + 2 > TraversalStackCapacity)
+					return false;
+				stack[stackSize++] = node.left;
+				stack[stackSize++] = node.right;
+			}
+		}
+		return false;
+	}
+
+private:
+	struct Node
+	{
+		glm::vec3 boundsMin;
+		glm::vec3 boundsMax;
+		size_t begin;
+		size_t end;
+		int left;
+		int right;
+	};
+
+	const std::vector<TrianglePlane>* triangles;
+	std::vector<size_t> indices;
+	std::vector<Node> nodes;
+
+	static glm::vec3 triangleMinimum(const TrianglePlane& triangle)
+	{
+		return glm::min(triangle.v0, glm::min(triangle.v1, triangle.v2));
+	}
+
+	static glm::vec3 triangleMaximum(const TrianglePlane& triangle)
+	{
+		return glm::max(triangle.v0, glm::max(triangle.v1, triangle.v2));
+	}
+
+	static glm::vec3 triangleCentroid(const TrianglePlane& triangle)
+	{
+		return (triangle.v0 + triangle.v1 + triangle.v2) / 3.0f;
+	}
+
+	int buildNode(size_t begin, size_t end)
+	{
+		Node node;
+		node.boundsMin = glm::vec3(std::numeric_limits<float>::max());
+		node.boundsMax = glm::vec3(-std::numeric_limits<float>::max());
+		glm::vec3 centroidMin(std::numeric_limits<float>::max());
+		glm::vec3 centroidMax(-std::numeric_limits<float>::max());
+		for (size_t i = begin; i < end; ++i)
+		{
+			const TrianglePlane& triangle = (*triangles)[indices[i]];
+			node.boundsMin = glm::min(node.boundsMin, triangleMinimum(triangle));
+			node.boundsMax = glm::max(node.boundsMax, triangleMaximum(triangle));
+			const glm::vec3 centroid = triangleCentroid(triangle);
+			centroidMin = glm::min(centroidMin, centroid);
+			centroidMax = glm::max(centroidMax, centroid);
+		}
+		node.begin = begin;
+		node.end = end;
+		node.left = -1;
+		node.right = -1;
+		const int nodeIndex = static_cast<int>(nodes.size());
+		nodes.push_back(node);
+		if (end - begin <= 4)
+			return nodeIndex;
+
+		const glm::vec3 extent = centroidMax - centroidMin;
+		int axis = 0;
+		if (extent.y > extent.x && extent.y >= extent.z)
+			axis = 1;
+		else if (extent.z > extent.x)
+			axis = 2;
+		const size_t middle = begin + (end - begin) / 2;
+		std::nth_element(indices.begin() + begin, indices.begin() + middle, indices.begin() + end,
+			[&](size_t left, size_t right) {
+				const float leftValue = triangleCentroid((*triangles)[left])[axis];
+				const float rightValue = triangleCentroid((*triangles)[right])[axis];
+				return leftValue == rightValue ? left < right : leftValue < rightValue;
+			});
+		const int left = buildNode(begin, middle);
+		const int right = buildNode(middle, end);
+		nodes[nodeIndex].left = left;
+		nodes[nodeIndex].right = right;
+		return nodeIndex;
+	}
+
+	static bool intersectBounds(const Ray& ray, const glm::vec3& boundsMin,
+		const glm::vec3& boundsMax, float maximumDistance, float& nearDistance)
+	{
+		float minimum = 0.0f;
+		float maximum = maximumDistance;
+		for (int axis = 0; axis < 3; ++axis)
+		{
+			const float origin = ray.position[axis];
+			const float direction = ray.direction[axis];
+			if (std::fabs(direction) < 1.0e-8f)
+			{
+				if (origin < boundsMin[axis] || origin > boundsMax[axis])
+					return false;
+				continue;
+			}
+			const float inverseDirection = 1.0f / direction;
+			float first = (boundsMin[axis] - origin) * inverseDirection;
+			float second = (boundsMax[axis] - origin) * inverseDirection;
+			if (first > second)
+				std::swap(first, second);
+			minimum = max(minimum, first);
+			maximum = min(maximum, second);
+			if (maximum < minimum)
+				return false;
+		}
+		nearDistance = minimum;
+		return true;
+	}
+};
+
+glm::vec3 getFragColor(glm::vec3& FragPos,glm::vec3& viewPos, glm::vec3& Normal,
+	Material& material, Light& light, std::vector<TrianglePlane>& trianglePlanes,
+	const SceneAcceleration* acceleration)
 {
 	glm::vec3 N = glm::normalize(Normal);
 	const glm::vec3 toLight = light.position - FragPos;
@@ -204,18 +445,25 @@ glm::vec3 getFragColor(glm::vec3& FragPos,glm::vec3& viewPos, glm::vec3& Normal,
 	}
 	else
 	{
-		const glm::vec3 H = glm::normalize(V + L);
+		const glm::vec3 halfVector = V + L;
+		const float halfVectorLengthSquared = glm::dot(halfVector, halfVector);
 		glm::vec3 F0(dielectricF0FromIor(material.ior));
 		F0 = glm::mix(F0, material.albedo, material.metallic);
 		const glm::vec3 radiance = light.color / (lightDistance * lightDistance);
-		const float NDF = DistributionGGX(N, H, material.roughness);
-		const float G = GeometrySmith(N, V, L, material.roughness);
-		const glm::vec3 F = fresnelSchlick(max(glm::dot(H, V), 0.0f), F0);
-		const glm::vec3 numerator = NDF * G * F;
-		const float denominator = 4.0f * max(glm::dot(N, V), 0.0f) * max(glm::dot(N, L), 0.0f) + 0.001f;
-		const glm::vec3 specular = numerator / denominator;
-		glm::vec3 kD = (glm::vec3(1.0f) - F) * (1.0f - material.metallic);
+		const float NdotV = max(glm::dot(N, V), 0.0f);
 		const float NdotL = max(glm::dot(N, L), 0.0f);
+		glm::vec3 specular(0.0f);
+		glm::vec3 F = F0;
+		if (halfVectorLengthSquared > 1.0e-12f && NdotV > 0.0f && NdotL > 0.0f)
+		{
+			const glm::vec3 H = halfVector / sqrt(halfVectorLengthSquared);
+			const float NDF = DistributionGGX(N, H, material.roughness);
+			const float G = GeometrySmith(N, V, L, material.roughness);
+			F = fresnelSchlick(glm::clamp(glm::dot(H, V), 0.0f, 1.0f), F0);
+			const float denominator = max(4.0f * NdotV * NdotL, 1.0e-8f);
+			specular = NDF * G * F / denominator;
+		}
+		const glm::vec3 kD = (glm::vec3(1.0f) - F) * (1.0f - material.metallic);
 		result = (kD * material.albedo / PI + specular) * radiance * NdotL;
 	}
 
@@ -224,14 +472,20 @@ glm::vec3 getFragColor(glm::vec3& FragPos,glm::vec3& viewPos, glm::vec3& Normal,
 		// 该 epsilon 仅用于避免 shadow ray 与发射面自相交，不改变光照能量。
 		const float rayEpsilon = 1.0e-4f;
 		Ray ray(FragPos + N * rayEpsilon, L);
-		for (TrianglePlane& trianglePlane : trianglePlanes)
+		if (acceleration != nullptr)
 		{
-			glm::vec3 intersection;
-			float t;
-			int interType = ray.linearIntersectTriangle(trianglePlane, intersection, t);
-			if (interType == 0 && t < lightDistance - rayEpsilon)
-			{
+			if (acceleration->anyHit(ray, lightDistance - rayEpsilon))
 				return occludedResult;
+		}
+		else
+		{
+			for (const TrianglePlane& trianglePlane : trianglePlanes)
+			{
+				glm::vec3 intersection;
+				float t;
+				const int interType = ray.linearIntersectTriangle(trianglePlane, intersection, t);
+				if (interType == 0 && t < lightDistance - rayEpsilon)
+					return occludedResult;
 			}
 		}
 	}
@@ -248,21 +502,31 @@ public:
 	Material surfel_material;
 	glm::vec3 color;
 	Surfel(){}
-	Surfel(glm::vec3 pos, glm::vec3 probePos, glm::vec3 norm, Material& material, Light& light, std::vector<TrianglePlane>& triangleplanes) :position(pos), probePosition(probePos), normal(norm)
+	Surfel(glm::vec3 pos, glm::vec3 probePos, glm::vec3 norm, Material& material,
+		Light& light, std::vector<TrianglePlane>& triangleplanes,
+		const SceneAcceleration* acceleration = nullptr)
+		:position(pos), probePosition(probePos), normal(norm)
 	{
 		surfel_material = material;
-		color = getFragColor(position, probePosition, normal, material, light, triangleplanes);
+		color = getFragColor(position, probePosition, normal, material, light,
+			triangleplanes, acceleration);
 	}
 
-	Surfel(glm::vec3 pos, glm::vec3 probePos, TrianglePlane& trianglePlane, Light& light, std::vector<TrianglePlane>& triangleplanes) :position(pos), probePosition(probePos), normal(trianglePlane.normal)
+	Surfel(glm::vec3 pos, glm::vec3 probePos, const TrianglePlane& trianglePlane,
+		Light& light, std::vector<TrianglePlane>& triangleplanes,
+		const SceneAcceleration* acceleration = nullptr)
+		:position(pos), probePosition(probePos), normal(trianglePlane.normal)
 	{
 		surfel_material = trianglePlane.material;
-		color = getFragColor(position, probePosition, normal, trianglePlane.material, light, triangleplanes);
+		color = getFragColor(position, probePosition, normal, surfel_material, light,
+			triangleplanes, acceleration);
 	}
-	
-	void SetColor(Light& light, vector<TrianglePlane>& triangleplanes)
+
+	void SetColor(Light& light, vector<TrianglePlane>& triangleplanes,
+		const SceneAcceleration* acceleration = nullptr)
 	{
-		color = getFragColor(position, probePosition, normal, surfel_material, light, triangleplanes);
+		color = getFragColor(position, probePosition, normal, surfel_material, light,
+			triangleplanes, acceleration);
 	}
 };
 
@@ -270,52 +534,44 @@ class Probe
 {
 public:
 	glm::vec3 position;
+	bool valid;
 	std::vector<Ray> rays;
 	std::vector<Surfel> surfels;
 	// compacted Surfel 通过此索引保持与原始 Ray sample 的一一映射。
 	std::vector<size_t> surfelRayIndices;
 	std::vector<glm::vec3> irradiances;
 	
-	Probe(glm::vec3 pos) :position(pos)
+	Probe(glm::vec3 pos) :position(pos), valid(true)
 	{
 		GenerateSampleRays();
 	}
 
-	Probe(glm::vec3 pos, std::vector<TrianglePlane>& trianglePlanes,Light& light) :position(pos)
+	Probe(glm::vec3 pos, std::vector<TrianglePlane>& trianglePlanes, Light& light,
+		const SceneAcceleration* acceleration = nullptr) :position(pos), valid(true)
 	{
 		GenerateSampleRays();
-		GenerateSurfels(trianglePlanes,light);
-		CalculateIrradiance();
+		GenerateSurfels(trianglePlanes, light, acceleration);
 	}
 
-	float Random()
-	{
-		float random = (float)(rand() % 1000) / 1000.0f;
-		return(random);
-	}
-	void GenerateSampleRays(int N=10)
+	void GenerateSampleRays(int sampleCount=256)
 	{
 		rays.clear();
-		const char* visualTest = std::getenv("PRT_VISUAL_TEST");
-		const unsigned int seed = visualTest != nullptr && visualTest[0] == '1'
-			? 1337u
-			: static_cast<unsigned int>(time(NULL));
-		srand(seed);
-		for (int i = 0; i < N; i++)
+		if (sampleCount <= 0)
+			return;
+
+		// Spherical Fibonacci 是 deterministic low-discrepancy sequence；所有 Probe 使用相同
+		// directions，避免 global rand/wall clock，并使空间 interpolation 比较同一组角向 samples。
+		const float goldenAngle = PI * (3.0f - sqrt(5.0f));
+		rays.reserve(static_cast<size_t>(sampleCount));
+		for (int i = 0; i < sampleCount; ++i)
 		{
-			for (int j = 0; j < N; j++)
-			{
-				float a = (((float)i) + Random()) / (float)N;
-				float b = (((float)j) + Random()) / (float)N;
-				float theta = 2 * acos(sqrt(1 - a));
-				float phi = 2 * PI * b;
-				float x = sin(theta) * cos(phi);
-				float y = sin(theta) * sin(phi);
-				float z = cos(theta);
-				glm::vec3 dir = glm::vec3(x, y, z);
-				Ray ray(position, dir, theta, phi);
-				rays.push_back(ray);
-			}
+			const float z = 1.0f - 2.0f * (static_cast<float>(i) + 0.5f)
+				/ static_cast<float>(sampleCount);
+			const float radius = sqrt(max(0.0f, 1.0f - z * z));
+			const float phi = goldenAngle * static_cast<float>(i);
+			const glm::vec3 direction(radius * cos(phi), radius * sin(phi), z);
+			const float theta = acos(glm::clamp(z, -1.0f, 1.0f));
+			rays.push_back(Ray(position, direction, theta, phi));
 		}
 	};
 	
@@ -364,33 +620,47 @@ public:
 	//		}
 	//	}
 	//}
-	void GenerateSurfels(std::vector<TrianglePlane>& trianglePlanes, Light& light)
+	void GenerateSurfels(std::vector<TrianglePlane>& trianglePlanes, Light& light,
+		const SceneAcceleration* acceleration = nullptr)
 	{
 		surfels.clear();
 		surfelRayIndices.clear();
 		for (size_t rayIndex = 0; rayIndex < rays.size(); ++rayIndex)
 		{
 			Ray& ray = rays[rayIndex];
-			Surfel surfel;
-			float t=-0.0001f;
-			for (TrianglePlane& trianglePlane : trianglePlanes)
+			SceneAcceleration::Hit acceleratedHit;
+			const TrianglePlane* nearestTriangle = nullptr;
+			glm::vec3 nearestIntersection(0.0f);
+			float nearestDistance = 0.0f;
+			if (acceleration != nullptr && acceleration->nearestHit(ray, acceleratedHit))
 			{
-				glm::vec3 intersection;
-				float t_tmp;
-				int interType = ray.linearIntersectTriangle(trianglePlane, intersection, t_tmp);
-				if (interType == 0)
+				nearestTriangle = acceleratedHit.triangle;
+				nearestIntersection = acceleratedHit.position;
+				nearestDistance = acceleratedHit.distance;
+			}
+			else if (acceleration == nullptr)
+			{
+				for (const TrianglePlane& trianglePlane : trianglePlanes)
 				{
-					Surfel surfel_tmp(intersection, position, trianglePlane, light, trianglePlanes);
-					if (t < 0.0f) { t = t_tmp; surfel = surfel_tmp; }
-					else
+					glm::vec3 intersection;
+					float distance;
+					const int intersectionType = ray.linearIntersectTriangle(
+						trianglePlane, intersection, distance);
+					if (intersectionType == 0
+						&& (nearestTriangle == nullptr || distance < nearestDistance))
 					{
-						if (t_tmp < t) { t = t_tmp; surfel = surfel_tmp; }
+						nearestDistance = distance;
+						nearestIntersection = intersection;
+						nearestTriangle = &trianglePlane;
 					}
 				}
 			}
-			if (t > 0.0f)
+			if (nearestTriangle != nullptr)
 			{
-				surfels.push_back(surfel);
+				// 只有 nearest hit 才执行 BRDF 与 light visibility；远处被遮挡 triangle 不应产生
+				// 无效 shading work，也不能影响该 Probe direction 的 incoming radiance。
+				surfels.push_back(Surfel(nearestIntersection, position, *nearestTriangle,
+					light, trianglePlanes, acceleration));
 				surfelRayIndices.push_back(rayIndex);
 			}
 		}
@@ -508,15 +778,17 @@ std::vector<TrianglePlane> GetTrianglePlanes(int wall_num, float wallVertices[],
 	return trianglePlanes;
 }
 
-std::vector<Probe> GenerateProbes(std::vector<glm::vec3>& probePositions, std::vector<TrianglePlane>& trianglePlanes, Light& light)
+std::vector<Probe> GenerateProbes(std::vector<glm::vec3>& probePositions,
+	std::vector<TrianglePlane>& trianglePlanes, Light& light,
+	const SceneAcceleration* acceleration = nullptr)
 {
 	std::vector<Probe> probes;
 	for (glm::vec3& probePosition : probePositions)
 	{
-		Probe probe(probePosition, trianglePlanes, light);
+		Probe probe(probePosition, trianglePlanes, light, acceleration);
 		probes.push_back(probe);
 	}
-	
+
 	return probes;
 }
 
@@ -712,66 +984,31 @@ glm::vec3* ProjectRadianceFunctionSH(Probe& probe, int bands)
 	}
 	return coeffs;
 }
+float LambertIrradianceBandFactor(int band)
+{
+	if (band == 0)
+		return PI;
+	if (band == 1)
+		return 2.0f * PI / 3.0f;
+	if (band == 2)
+		return PI / 4.0f;
+	return 0.0f;
+}
+
 glm::vec3* ProjectIrradianceFunctionSH(Probe& probe, int bands)
 {
-	glm::vec3* coeffs = new glm::vec3[bands * bands];
-	PrecomputeSHFunctions(probe, bands);
-	for (int i = 0; i < bands * bands; i++)
+	// Lambertian irradiance 是 incoming radiance 与 clamped-cosine kernel 的 spherical
+	// convolution。先投影 radiance，再按 band analytic convolution，避免先离散 convolution、
+	// 再离散 projection 的双重 Monte Carlo 误差。
+	glm::vec3* coefficients = ProjectRadianceFunctionSH(probe, bands);
+	for (int l = 0; l < bands; ++l)
 	{
-		coeffs[i].r = 0.0f;
-		coeffs[i].g = 0.0f;
-		coeffs[i].b = 0.0f;
-	}
-	const size_t sampleCount = std::min(probe.irradiances.size(), probe.rays.size());
-	for (size_t i = 0; i < sampleCount; ++i)
-	{
-		glm::vec3& irradience = probe.irradiances[i];
-		for (int j = 0; j < bands * bands; j++)
+		const float factor = LambertIrradianceBandFactor(l);
+		for (int m = -l; m <= l; ++m)
 		{
-			float sh_function = probe.rays[i].sh_functions[j];
-			coeffs[j].r += (irradience.r * sh_function);
-			coeffs[j].g += (irradience.g * sh_function);
-			coeffs[j].b += (irradience.b * sh_function);
+			const int coefficientIndex = l * (l + 1) + m;
+			coefficients[coefficientIndex] *= factor;
 		}
 	}
-	const float scale = probe.rays.empty() ? 0.0f : 4.0f * PI / static_cast<float>(probe.rays.size());
-	for (int i = 0; i < bands * bands; i++)
-	{
-		coeffs[i].r *= scale;
-		coeffs[i].g *= scale;
-		coeffs[i].b *= scale;
-	}
-	return coeffs;
-}
-int probe_is_inCube(Probe& probe, int cube_num, glm::vec3 cubePositions[], float cube_length)
-{
-	glm::vec3 pos = probe.position;
-	for (int i = 0; i < cube_num; i++)
-	{
-		if (std::fabs(cubePositions[i].x - pos.x) < cube_length / 2.0f
-			&& std::fabs(cubePositions[i].y - pos.y) < cube_length / 2.0f
-			&& std::fabs(cubePositions[i].z - pos.z) < cube_length / 2.0f) return i; //return Cube id
-	}
-	return -1;//probe is not in Cubes
-}
-void improve_probesInCubes(std::vector<Probe>& probes, int cube_num, glm::vec3 cubePositions[], std::vector<TrianglePlane>& trianglePlanes, int wall_num, Light& light)
-{
-	for (int i = 0; i < probes.size(); i++)
-	{
-		int id = probe_is_inCube(probes[i], cube_num, cubePositions, 2.0f);
-		if (id != -1)
-		{
-			std::vector<TrianglePlane> trianglePlanes_tmp;
-			for (int j = 0; j < trianglePlanes.size(); j++)
-			{
-				if (!(j >= (12 * wall_num + id * 12) && j < (12 * wall_num + (id + 1) * 12)))
-				{
-					trianglePlanes_tmp.push_back(trianglePlanes[j]);
-				}
-			}
-			/*trianglePlanes_tmp=GetTrianglePlanes(wall_num, wallVertices, wall_material_objectColor, wallPositions, wallAngle, wallAxis,
-				0, cubeVertices, cube_material_objectColor, cubePositions);*/
-			probes[i] = Probe(probes[i].position, trianglePlanes_tmp, light);
-		}
-	}
+	return coefficients;
 }

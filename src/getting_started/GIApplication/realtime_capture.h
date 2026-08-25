@@ -6,6 +6,7 @@
 #include <glm/glm.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -78,6 +79,36 @@ inline bool createDirectories(const std::string& path)
         }
     }
     return createDirectory(current);
+}
+
+inline bool removeFile(const std::string& path)
+{
+    return std::remove(path.c_str()) == 0;
+}
+
+inline bool removeDirectory(const std::string& path)
+{
+#ifdef _WIN32
+    return _rmdir(path.c_str()) == 0;
+#else
+    return rmdir(path.c_str()) == 0;
+#endif
+}
+
+inline bool renameFile(const std::string& source, const std::string& destination)
+{
+    return std::rename(source.c_str(), destination.c_str()) == 0;
+}
+
+inline void cleanupCaptureDirectory(const std::string& directory)
+{
+    removeFile(joinPath(directory, "realtime.png.tmp"));
+    removeFile(joinPath(directory, "indirect-linear.pfm.tmp"));
+    removeFile(joinPath(directory, "state.json.tmp"));
+    removeFile(joinPath(directory, "realtime.png"));
+    removeFile(joinPath(directory, "indirect-linear.pfm"));
+    removeFile(joinPath(directory, "state.json"));
+    removeDirectory(directory);
 }
 
 inline std::string parentPath(const std::string& path)
@@ -272,12 +303,45 @@ inline bool writeRgbPfm(const std::string& path, const std::vector<float>& rgb,
     return succeeded && !file.fail();
 }
 
-// 自动化运行时按需导出 realtime buffers；不会修改 render-state test set。
-inline bool captureFrame(const std::string& outputRoot, const std::string& caseId,
-    const State& state, int width, int height, const std::vector<float>& indirectLinear)
+inline float reinhard(float linearValue)
 {
-    if (outputRoot.empty() || caseId.empty()
-        || indirectLinear.size() != static_cast<std::size_t>(width) * height * 3u)
+    const float nonNegative = std::max(linearValue, 0.0f);
+    return nonNegative / (1.0f + nonNegative);
+}
+
+inline float linearToSrgb(float linearValue)
+{
+    const float clamped = std::max(0.0f, std::min(linearValue, 1.0f));
+    return clamped <= 0.0031308f
+        ? 12.92f * clamped
+        : 1.055f * std::pow(clamped, 1.0f / 2.4f) - 0.055f;
+}
+
+inline unsigned char linearHdrToSrgb8(float linearValue)
+{
+    const float encoded = linearToSrgb(reinhard(linearValue));
+    return static_cast<unsigned char>(std::floor(encoded * 255.0f + 0.5f));
+}
+
+inline bool writeTextFile(const std::string& path, const std::string& contents)
+{
+    std::ofstream file(path.c_str(), std::ios::binary | std::ios::trunc);
+    file << contents;
+    file.flush();
+    const bool succeeded = file.good();
+    file.close();
+    return succeeded && !file.fail();
+}
+
+// 自动化运行时从 dedicated linear resolve buffers 导出，不依赖 default framebuffer
+// format、dithering 或 driver 的 float-to-UNORM conversion。
+inline bool captureFrame(const std::string& outputRoot, const std::string& caseId,
+    const State& state, int width, int height, const std::vector<float>& combinedLinear,
+    const std::vector<float>& indirectLinear)
+{
+    const std::size_t sampleCount = static_cast<std::size_t>(width) * height * 3u;
+    if (outputRoot.empty() || caseId.empty() || width <= 0 || height <= 0
+        || combinedLinear.size() != sampleCount || indirectLinear.size() != sampleCount)
     {
         return false;
     }
@@ -286,23 +350,36 @@ inline bool captureFrame(const std::string& outputRoot, const std::string& caseI
     if (directoryExists(caseDirectory) || !createDirectories(caseDirectory))
         return false;
 
-    std::vector<unsigned char> pixels(static_cast<std::size_t>(width) * height * 3u);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadBuffer(GL_BACK);
-    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, &pixels[0]);
-    if (!writeRgbPng(joinPath(caseDirectory, "realtime.png"), pixels, width, height)
-        || !writeRgbPfm(joinPath(caseDirectory, "indirect-linear.pfm"),
-            indirectLinear, width, height))
+    std::vector<unsigned char> pixels(sampleCount);
+    for (std::size_t index = 0; index < sampleCount; ++index)
     {
+        if (!std::isfinite(combinedLinear[index]) || !std::isfinite(indirectLinear[index]))
+        {
+            cleanupCaptureDirectory(caseDirectory);
+            return false;
+        }
+        pixels[index] = linearHdrToSrgb8(combinedLinear[index]);
+    }
+
+    const std::string pngTemporary = joinPath(caseDirectory, "realtime.png.tmp");
+    const std::string pfmTemporary = joinPath(caseDirectory, "indirect-linear.pfm.tmp");
+    const std::string stateTemporary = joinPath(caseDirectory, "state.json.tmp");
+    if (!writeRgbPng(pngTemporary, pixels, width, height)
+        || !writeRgbPfm(pfmTemporary, indirectLinear, width, height)
+        || !writeTextFile(stateTemporary, stateRecord(state, caseId) + '\n'))
+    {
+        cleanupCaptureDirectory(caseDirectory);
         return false;
     }
 
-    std::ofstream metadata(joinPath(caseDirectory, "state.json").c_str(), std::ios::binary);
-    metadata << stateRecord(state, caseId) << '\n';
-    metadata.flush();
-    const bool succeeded = metadata.good();
-    metadata.close();
-    return succeeded && !metadata.fail();
+    if (!renameFile(pngTemporary, joinPath(caseDirectory, "realtime.png"))
+        || !renameFile(pfmTemporary, joinPath(caseDirectory, "indirect-linear.pfm"))
+        || !renameFile(stateTemporary, joinPath(caseDirectory, "state.json")))
+    {
+        cleanupCaptureDirectory(caseDirectory);
+        return false;
+    }
+    return true;
 }
 }
 
