@@ -6,6 +6,7 @@
 #include <glm/glm.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -20,6 +21,7 @@
 #else
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 #endif
 
 namespace PrtRealtimeCapture
@@ -84,6 +86,41 @@ inline std::string parentPath(const std::string& path)
 {
     const std::size_t separator = path.find_last_of("/\\");
     return separator == std::string::npos ? std::string() : path.substr(0, separator);
+}
+
+inline bool removeFileIfPresent(const std::string& path)
+{
+    std::ifstream input(path.c_str(), std::ios::binary);
+    if (!input.good())
+        return true;
+    input.close();
+    return std::remove(path.c_str()) == 0;
+}
+
+inline bool removeDirectory(const std::string& path)
+{
+#ifdef _WIN32
+    return _rmdir(path.c_str()) == 0;
+#else
+    return rmdir(path.c_str()) == 0;
+#endif
+}
+
+inline bool renameDirectory(const std::string& source, const std::string& destination)
+{
+#ifdef _WIN32
+    return MoveFileExA(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return std::rename(source.c_str(), destination.c_str()) == 0;
+#endif
+}
+
+inline void removePartialCapture(const std::string& directory)
+{
+    removeFileIfPresent(joinPath(directory, "realtime.png"));
+    removeFileIfPresent(joinPath(directory, "indirect-linear.pfm"));
+    removeFileIfPresent(joinPath(directory, "state.json"));
+    removeDirectory(directory);
 }
 
 inline std::string statePayload(const State& state)
@@ -198,6 +235,25 @@ inline void appendChunk(std::vector<unsigned char>& png, const char type[4],
     appendBigEndian(png, crc32(&png[crcStart], png.size() - crcStart));
 }
 
+inline unsigned char displayEncodeChannel(float linear)
+{
+    linear = std::max(linear, 0.0f);
+    const float mapped = linear / (linear + 1.0f);
+    const float srgb = mapped <= 0.0031308f
+        ? 12.92f * mapped
+        : 1.055f * std::pow(mapped, 1.0f / 2.4f) - 0.055f;
+    const float quantized = std::floor(std::max(0.0f, std::min(1.0f, srgb)) * 255.0f + 0.5f);
+    return static_cast<unsigned char>(quantized);
+}
+
+inline std::vector<unsigned char> encodeDisplayRgb(const std::vector<float>& linearRgb)
+{
+    std::vector<unsigned char> encoded(linearRgb.size());
+    for (std::size_t index = 0; index < linearRgb.size(); ++index)
+        encoded[index] = displayEncodeChannel(linearRgb[index]);
+    return encoded;
+}
+
 inline bool writeRgbPng(const std::string& path, const std::vector<unsigned char>& rgb,
     int width, int height)
 {
@@ -274,35 +330,51 @@ inline bool writeRgbPfm(const std::string& path, const std::vector<float>& rgb,
 
 // 自动化运行时按需导出 realtime buffers；不会修改 render-state test set。
 inline bool captureFrame(const std::string& outputRoot, const std::string& caseId,
-    const State& state, int width, int height, const std::vector<float>& indirectLinear)
+    const State& state, int width, int height, const std::vector<float>& combinedLinear,
+    const std::vector<float>& indirectLinear)
 {
+    const std::size_t expectedValueCount = static_cast<std::size_t>(width) * height * 3u;
     if (outputRoot.empty() || caseId.empty()
-        || indirectLinear.size() != static_cast<std::size_t>(width) * height * 3u)
+        || combinedLinear.size() != expectedValueCount || indirectLinear.size() != expectedValueCount)
     {
         return false;
     }
-    const std::string caseDirectory = joinPath(joinPath(outputRoot, "cases"), caseId);
-    // 拒绝复用 case directory，避免旧文件与本次失败的 export 混在一起。
-    if (directoryExists(caseDirectory) || !createDirectories(caseDirectory))
+    const std::string casesDirectory = joinPath(outputRoot, "cases");
+    const std::string caseDirectory = joinPath(casesDirectory, caseId);
+    const std::string temporaryDirectory = joinPath(casesDirectory, "." + caseId + ".tmp");
+    // 最终目录只通过完成后的 directory rename 发布，避免观察到半写入 capture。
+    // 同名 temporary directory 也拒绝复用，以暴露先前 crash/stale state。
+    if (directoryExists(caseDirectory) || directoryExists(temporaryDirectory)
+        || !createDirectories(temporaryDirectory))
+    {
         return false;
+    }
 
-    std::vector<unsigned char> pixels(static_cast<std::size_t>(width) * height * 3u);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadBuffer(GL_BACK);
-    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, &pixels[0]);
-    if (!writeRgbPng(joinPath(caseDirectory, "realtime.png"), pixels, width, height)
-        || !writeRgbPfm(joinPath(caseDirectory, "indirect-linear.pfm"),
+    const std::vector<unsigned char> pixels = encodeDisplayRgb(combinedLinear);
+    if (!writeRgbPng(joinPath(temporaryDirectory, "realtime.png"), pixels, width, height)
+        || !writeRgbPfm(joinPath(temporaryDirectory, "indirect-linear.pfm"),
             indirectLinear, width, height))
     {
+        removePartialCapture(temporaryDirectory);
         return false;
     }
 
-    std::ofstream metadata(joinPath(caseDirectory, "state.json").c_str(), std::ios::binary);
+    std::ofstream metadata(joinPath(temporaryDirectory, "state.json").c_str(), std::ios::binary);
     metadata << stateRecord(state, caseId) << '\n';
     metadata.flush();
     const bool succeeded = metadata.good();
     metadata.close();
-    return succeeded && !metadata.fail();
+    if (!succeeded || metadata.fail())
+    {
+        removePartialCapture(temporaryDirectory);
+        return false;
+    }
+    if (!renameDirectory(temporaryDirectory, caseDirectory))
+    {
+        removePartialCapture(temporaryDirectory);
+        return false;
+    }
+    return true;
 }
 }
 

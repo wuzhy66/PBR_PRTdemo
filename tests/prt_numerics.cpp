@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <string>
 
 bool probe_useShadow = false;
@@ -89,11 +90,14 @@ void testSH3ProjectionKeepsQuadraticBand()
 {
     Probe probe(glm::vec3(0.0f));
     setFibonacciRays(probe, 512);
-    probe.irradiances.clear();
-    for (const Ray& ray : probe.rays)
+    probe.surfels.clear();
+    probe.surfelRayIndices.clear();
+    for (size_t rayIndex = 0; rayIndex < probe.rays.size(); ++rayIndex)
     {
-        const float quadraticSignal = ray.direction.z * ray.direction.z;
-        probe.irradiances.push_back(glm::vec3(quadraticSignal));
+        const float quadraticSignal = probe.rays[rayIndex].direction.z
+            * probe.rays[rayIndex].direction.z;
+        probe.surfels.push_back(makeSurfel(glm::vec3(quadraticSignal)));
+        probe.surfelRayIndices.push_back(rayIndex);
     }
 
     glm::vec3* coefficients = ProjectIrradianceFunctionSH(probe, 3);
@@ -102,12 +106,141 @@ void testSH3ProjectionKeepsQuadraticBand()
     delete[] coefficients;
 }
 
+void testDefaultSamplingIsDeterministicAndUniform()
+{
+    Probe first(glm::vec3(1.0f, 2.0f, 3.0f));
+    Probe second(glm::vec3(-4.0f, 5.0f, -6.0f));
+    check(first.rays.size() == 256 && second.rays.size() == 256,
+        "默认 Probe sampling 应使用固定 256 个方向");
+    if (first.rays.size() != second.rays.size() || first.rays.empty())
+        return;
+
+    glm::vec3 directionSum(0.0f);
+    float maxDirectionDifference = 0.0f;
+    float maxLengthError = 0.0f;
+    for (size_t index = 0; index < first.rays.size(); ++index)
+    {
+        directionSum += first.rays[index].direction;
+        maxDirectionDifference = std::max(maxDirectionDifference,
+            glm::length(first.rays[index].direction - second.rays[index].direction));
+        maxLengthError = std::max(maxLengthError,
+            std::fabs(glm::length(first.rays[index].direction) - 1.0f));
+    }
+    check(maxDirectionDifference < 1.0e-7f,
+        "不同 Probe 必须使用完全相同的 deterministic sampling directions");
+    check(glm::length(directionSum / static_cast<float>(first.rays.size())) < 1.0e-3f,
+        "Spherical Fibonacci sample 的一阶球面矩应接近零");
+    check(maxLengthError < 1.0e-6f, "所有 sample direction 必须是 unit vector");
+}
+
+void testAnalyticLambertConvolution()
+{
+    Probe probe(glm::vec3(0.0f));
+    setFibonacciRays(probe, 2048);
+    probe.surfels.clear();
+    probe.surfelRayIndices.clear();
+    const glm::vec3 radiance(1.0f, 0.5f, 0.25f);
+    for (size_t rayIndex = 0; rayIndex < probe.rays.size(); ++rayIndex)
+    {
+        probe.surfels.push_back(makeSurfel(radiance));
+        probe.surfelRayIndices.push_back(rayIndex);
+    }
+
+    glm::vec3* coefficients = ProjectIrradianceFunctionSH(probe, 3);
+    const glm::vec3 reconstructed = coefficients[0]
+        * CalculateSphericalHarmonic(0, 0, 0.0f, 0.0f, 1.0f);
+    check(glm::length(reconstructed - PI * radiance) < 2.0e-3f,
+        "constant radiance 经 analytic Lambert convolution 应重建为 PI * radiance");
+    float directionalEnergy = 0.0f;
+    for (int coefficient = 1; coefficient < 9; ++coefficient)
+        directionalEnergy += glm::length(coefficients[coefficient]);
+    check(directionalEnergy < 0.02f,
+        "constant radiance 不应产生显著 directional SH energy");
+    delete[] coefficients;
+}
+
+Material makeMaterial();
+Light makeLight();
+
 void testDielectricF0UsesIor()
 {
     check(std::fabs(dielectricF0FromIor(1.5f) - 0.04f) < 1.0e-6f,
         "IOR=1.5 的 dielectric normal-incidence Fresnel reflectance 应为 0.04");
     check(std::fabs(dielectricF0FromIor(1.0f)) < 1.0e-6f,
         "相同介质边界 IOR=1.0 时 Fresnel reflectance 应为 0");
+}
+
+float evaluatePolynomial6(float x, const float coefficients[7])
+{
+    float result = coefficients[6];
+    for (int index = 5; index >= 0; --index)
+        result = result * x + coefficients[index];
+    return result;
+}
+
+void testFullyRoughGgxSplitSumFit()
+{
+    const float coefficientsA[7] = {
+        0.59396569f, -0.54032892f, 0.48301635f, -0.43007422f,
+        0.32721382f, -0.16524804f, 0.03828067f
+    };
+    const float coefficientsB[7] = {
+        0.01973149f, -0.07277295f, 0.12139635f, -0.12381157f,
+        0.08339306f, -0.03443113f, 0.00652854f
+    };
+    struct Fixture
+    {
+        float NdotV;
+        float expectedDirectionalAlbedo;
+    };
+    const Fixture fixtures[] = {
+        { 0.0f, 0.04348977f },
+        { 0.1f, 0.03532671f },
+        { 0.5f, 0.01872289f },
+        { 1.0f, 0.01230638f }
+    };
+    for (const Fixture& fixture : fixtures)
+    {
+        const float A = evaluatePolynomial6(fixture.NdotV, coefficientsA);
+        const float B = evaluatePolynomial6(fixture.NdotV, coefficientsB);
+        const float directionalAlbedo = 0.04f * A + B;
+        check(std::fabs(directionalAlbedo - fixture.expectedDirectionalAlbedo) < 2.0e-6f,
+            "fully rough GGX split-sum fit 应匹配 deterministic hemisphere integral");
+    }
+}
+
+void testPbrInverseSquareAndFiniteGrazingResponse()
+{
+#ifndef PRT_TEST_PHONG
+    const bool previousProbeShadow = probe_useShadow;
+    probe_useShadow = false;
+    Material material = makeMaterial();
+    material.roughness = 1.0f;
+    Light light = makeLight();
+    light.color = glm::vec3(100.0f);
+    std::vector<TrianglePlane> triangles;
+    glm::vec3 position(0.0f);
+    glm::vec3 normal(0.0f, 0.0f, 1.0f);
+    glm::vec3 viewPosition(0.0f, 0.0f, 2.0f);
+
+    light.position = glm::vec3(0.0f, 0.0f, 2.0f);
+    const glm::vec3 nearResponse = getFragColor(
+        position, viewPosition, normal, material, light, triangles);
+    light.position = glm::vec3(0.0f, 0.0f, 4.0f);
+    const glm::vec3 farResponse = getFragColor(
+        position, viewPosition, normal, material, light, triangles);
+    check(std::fabs(nearResponse.r / farResponse.r - 4.0f) < 1.0e-4f,
+        "point-light PBR response 应严格遵循 inverse-square ratio");
+
+    glm::vec3 grazingView(2.0f, 0.0f, 1.0e-6f);
+    light.position = glm::vec3(2.0f, 0.0f, 1.0e-6f);
+    const glm::vec3 grazing = getFragColor(
+        position, grazingView, normal, material, light, triangles);
+    check(std::isfinite(grazing.r) && std::isfinite(grazing.g) && std::isfinite(grazing.b)
+        && grazing.r >= 0.0f && grazing.g >= 0.0f && grazing.b >= 0.0f,
+        "grazing GGX response 必须 finite 且 non-negative");
+    probe_useShadow = previousProbeShadow;
+#endif
 }
 
 Material makeMaterial()
@@ -164,6 +297,65 @@ void testCompactedSurfelKeepsRayMapping()
     delete[] coefficients;
 }
 
+void testBvhMatchesBruteForce()
+{
+    Material material = makeMaterial();
+    std::vector<TrianglePlane> triangles;
+    triangles.push_back(TrianglePlane(
+        glm::vec3(-2.0f, -2.0f, 3.0f), glm::vec3(2.0f, -2.0f, 3.0f),
+        glm::vec3(0.0f, 2.0f, 3.0f), glm::vec3(0.0f, 0.0f, -1.0f), material));
+    triangles.push_back(TrianglePlane(
+        glm::vec3(-2.0f, -2.0f, 6.0f), glm::vec3(2.0f, -2.0f, 6.0f),
+        glm::vec3(0.0f, 2.0f, 6.0f), glm::vec3(0.0f, 0.0f, -1.0f), material));
+    triangles.push_back(TrianglePlane(
+        glm::vec3(4.0f, -1.0f, 1.0f), glm::vec3(4.0f, 1.0f, 1.0f),
+        glm::vec3(4.0f, 0.0f, 4.0f), glm::vec3(-1.0f, 0.0f, 0.0f), material));
+    SceneAcceleration acceleration(triangles);
+
+    const glm::vec3 directions[] = {
+        glm::vec3(0.0f, 0.0f, 1.0f),
+        glm::vec3(4.0f, 0.0f, 2.0f),
+        glm::vec3(-1.0f, 0.0f, 1.0f)
+    };
+    for (const glm::vec3& direction : directions)
+    {
+        Ray ray(glm::vec3(0.0f), glm::normalize(direction));
+        bool bruteFound = false;
+        float bruteDistance = std::numeric_limits<float>::max();
+        size_t bruteTriangle = 0;
+        glm::vec3 bruteIntersection(0.0f);
+        for (size_t triangleIndex = 0; triangleIndex < triangles.size(); ++triangleIndex)
+        {
+            glm::vec3 intersection;
+            float distance;
+            if (ray.linearIntersectTriangle(triangles[triangleIndex], intersection, distance) == 0
+                && distance < bruteDistance)
+            {
+                bruteFound = true;
+                bruteDistance = distance;
+                bruteTriangle = triangleIndex;
+                bruteIntersection = intersection;
+            }
+        }
+
+        size_t bvhTriangle = 0;
+        glm::vec3 bvhIntersection(0.0f);
+        float bvhDistance = std::numeric_limits<float>::max();
+        const bool bvhFound = acceleration.nearestHit(
+            ray, bvhDistance, bvhTriangle, bvhIntersection, bvhDistance);
+        check(bvhFound == bruteFound, "BVH nearest-hit 的 hit/miss 必须与 brute force 一致");
+        if (bvhFound && bruteFound)
+        {
+            check(bvhTriangle == bruteTriangle
+                && std::fabs(bvhDistance - bruteDistance) < 1.0e-6f
+                && glm::length(bvhIntersection - bruteIntersection) < 1.0e-6f,
+                "BVH nearest-hit 的 triangle、distance 与 position 必须与 brute force 一致");
+        }
+        check(acceleration.anyHit(ray, 4.0f) == (bruteFound && bruteDistance < 4.0f),
+            "BVH any-hit 必须服从 maximum distance");
+    }
+}
+
 void testOccludedPointLightHasNoEnergyLeak()
 {
     const bool previousProbeShadow = probe_useShadow;
@@ -205,8 +397,13 @@ int main()
     testConstantRadianceConvolution();
     testConvolutionMixesDirections();
     testSH3ProjectionKeepsQuadraticBand();
+    testDefaultSamplingIsDeterministicAndUniform();
+    testAnalyticLambertConvolution();
     testDielectricF0UsesIor();
+    testFullyRoughGgxSplitSumFit();
+    testPbrInverseSquareAndFiniteGrazingResponse();
     testCompactedSurfelKeepsRayMapping();
+    testBvhMatchesBruteForce();
     testOccludedPointLightHasNoEnergyLeak();
 
     if (failures != 0)

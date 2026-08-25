@@ -171,22 +171,24 @@ linear direct + linear indirect
 
 ```text
 Scene triangles
-    → uniform sphere Ray samples
+    → deterministic spherical-Fibonacci Ray samples
     → nearest triangle intersection
     → compacted Surfels + original Ray index
-    → cosine-weighted Irradiance convolution
-    → SH projection
-    → RGB coefficient 3D textures
-    → shader trilinear interpolation + SH reconstruction
+    → incoming radiance SH projection
+    → analytic Lambert clamped-cosine convolution
+    → RGB irradiance-coefficient 3D textures
+    → normal-biased trilinear interpolation + SH reconstruction
 ```
 
-对于均匀球面采样，Irradiance 使用 Monte Carlo estimator：
+Incoming radiance 使用固定 256-direction spherical-Fibonacci sequence 做 SH projection；未命中的 Ray 视为零 radiance，不能从 `4π/N` 归一化分母中移除。随后按 Lambert clamped-cosine kernel 对各 band 做解析 convolution：
 
 ```text
-E(n) ≈ (4π / N) Σ L(ωj) max(dot(n, ωj), 0)
+A0 = π
+A1 = 2π/3
+A2 = π/4
 ```
 
-其中 `N` 是总 Ray sample 数；未命中的 Ray 视为零 radiance，不能从归一化分母中移除。对于 constant radiance `L`，结果应收敛到 `πL`。由于 Surfel 会过滤未命中的 Ray，`surfelRayIndices` 用于保持 Surfel 与原始 direction/SH basis 的映射。
+这在 public SH3 contract 下直接得到 irradiance coefficients，避免先离散计算每个方向 irradiance、再二次投影的双重 sampling error。对于 constant radiance `L`，reconstruction 应收敛到 `πL`。由于 Surfel 会过滤未命中的 Ray，`surfelRayIndices` 用于保持 Surfel 与原始 direction/SH basis 的映射。Static scene 在初始化时构建 deterministic BVH，并缓存每个 Probe Ray 的 nearest surface hit；dynamic point light 更新只重新计算这些 Surfel 的 source radiance/visibility 和完整 SH coefficient generation，不再分多帧拼接不同 light state。Contract 固定 `roughness=1` 时，indirect specular 使用与 direct path 相同 GGX/Smith/Schlick BRDF 的 deterministic hemisphere integral 所拟合的 split-sum directional albedo，而不是固定 `F0` 的 Lambert lobe。
 
 主要实现位置：
 
@@ -321,7 +323,7 @@ One-shot automation 使用固定 ABI。调用方设置以下 environment variabl
 <output-root>/cases/<case-id>/state.json
 ```
 
-`realtime.png` 是不含 light/Probe visualization overlay 的 `800x600` RGB8 final display image；`indirect-linear.pfm` 是 `800x600` RGB32F linear-HDR indirect-only buffer。程序只在三份文件完整写入后返回 `0`。
+`realtime.png` 是不含 light/Probe visualization overlay 的 `800x600` RGB8 final display image；automation 先将 combined lighting resolve 到 dedicated `800x600 RGB32F` FBO，再由 CPU 执行与 shader 同定义的 Reinhard、exact sRGB 和 nearest RGB8 quantization，不依赖 default back-buffer format 或 dithering。`indirect-linear.pfm` 是 `800x600` RGB32F linear-HDR indirect-only buffer。三份文件先写入同 filesystem 的 hidden temporary case directory，flush/close 成功后再以 directory rename 发布最终 case；程序只在 publish 完成后返回 `0`。
 
 ## Repository layout
 
@@ -350,6 +352,6 @@ One-shot automation 使用固定 ABI。调用方设置以下 environment variabl
 - Windows build 通过 `vswhere` 动态发现任一 VS2022 edition 与 bundled CMake/Ninja；Linux build 使用 PATH 中的 CMake/Ninja/compiler 和 system graphics development packages。
 - 无 GPU/headless Linux 可以通过 Mesa llvmpipe + Xvfb 运行 deterministic one-shot evaluation，但该路径只适合 image correctness/模型能力评分，不代表真实 GPU FPS、driver behavior 或 RenderDoc performance profile。
 - RenderDoc frame capture 仍应在带真实 GPU 和可用 display server 的 workstation 上进行；llvmpipe 路径不是 GPU profiling substitute。
-- Probe/Surfel 与 Irradiance convolution 主要在 CPU 上计算；增加 Probe、Ray 或 SH band 数会明显增加初始化和动态更新成本。
+- Probe/Surfel intersection、source visibility 与 SH projection 主要在 CPU 上计算；增加 Probe、Ray 或 SH band 数会明显增加初始化和动态更新成本。
 - SH3 是固定自动化模式；交互切换 SH2/SH4 用于 compatibility/debug，不改变正式 render contract。
 - 这是实验性 renderer，resource lifetime、raw pointer 与 OpenGL object ownership 仍有进一步收敛空间。

@@ -77,16 +77,50 @@ int main()
         PrtRealtimeCapture::joinPath(outputRoot, "cases"), "case-existing");
     require(PrtRealtimeCapture::createDirectories(existingCase), "应能创建 existing case fixture");
     const std::vector<float> onePixel(3u, 0.0f);
-    require(!PrtRealtimeCapture::captureFrame(outputRoot, "case-existing", state, 1, 1, onePixel),
-        "existing case directory 必须在 GPU readback 前被拒绝");
+    require(!PrtRealtimeCapture::captureFrame(
+        outputRoot, "case-existing", state, 1, 1, onePixel, onePixel),
+        "existing case directory 必须在写出前被拒绝");
+
+    const std::string staleTemporaryCase = PrtRealtimeCapture::joinPath(
+        PrtRealtimeCapture::joinPath(outputRoot, "cases"), ".case-stale.tmp");
+    require(PrtRealtimeCapture::createDirectories(staleTemporaryCase),
+        "应能创建 stale temporary fixture");
+    require(!PrtRealtimeCapture::captureFrame(
+        outputRoot, "case-stale", state, 1, 1, onePixel, onePixel),
+        "stale temporary directory 必须在写出前被拒绝");
+
+    const std::string publishedCase = PrtRealtimeCapture::joinPath(
+        PrtRealtimeCapture::joinPath(outputRoot, "cases"), "case-published");
+    require(PrtRealtimeCapture::captureFrame(
+        outputRoot, "case-published", state, 1, 1, onePixel, onePixel),
+        "完整 capture 应通过 temporary directory 原子发布");
+    require(PrtRealtimeCapture::directoryExists(publishedCase),
+        "成功后最终 case directory 必须存在");
+    require(!PrtRealtimeCapture::directoryExists(PrtRealtimeCapture::joinPath(
+        PrtRealtimeCapture::joinPath(outputRoot, "cases"), ".case-published.tmp")),
+        "成功 publish 后不得残留 temporary directory");
+
+    require(PrtRealtimeCapture::displayEncodeChannel(0.0f) == 0,
+        "zero linear value 应编码为 sRGB 0");
+    require(PrtRealtimeCapture::displayEncodeChannel(1.0f) == 188,
+        "linear 1 经 Reinhard 后应编码为 sRGB8 188");
+    require(PrtRealtimeCapture::displayEncodeChannel(-1.0f) == 0,
+        "negative linear value 应在 display transform 前 clamp 到 0");
+    const std::vector<float> displayFixture = { 0.0f, 1.0f, 3.0f };
+    const std::vector<unsigned char> encoded = PrtRealtimeCapture::encodeDisplayRgb(displayFixture);
+    require(encoded.size() == 3u && encoded[0] == 0 && encoded[1] == 188 && encoded[2] == 225,
+        "CPU display encoding 必须匹配 Reinhard + exact sRGB + nearest RGB8");
 
     input.close();
     std::remove(path.c_str());
+    PrtRealtimeCapture::removePartialCapture(publishedCase);
 #ifdef _WIN32
+    _rmdir(staleTemporaryCase.c_str());
     _rmdir(existingCase.c_str());
     _rmdir(PrtRealtimeCapture::joinPath(outputRoot, "cases").c_str());
     _rmdir(outputRoot.c_str());
 #else
+    rmdir(staleTemporaryCase.c_str());
     rmdir(existingCase.c_str());
     rmdir(PrtRealtimeCapture::joinPath(outputRoot, "cases").c_str());
     rmdir(outputRoot.c_str());
