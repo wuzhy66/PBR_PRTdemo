@@ -16,6 +16,13 @@ set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# 源码含 UTF-8 中文注释。MSVC 默认按系统 active code page（如 GBK/936）解析源文件，
+# 会把多字节序列误判为续行或非法字符导致编译失败。显式声明 UTF-8 source charset，
+# 保证在任意系统 locale 下都能确定性编译，且不改变任何算法与输出。
+if(MSVC)
+  add_compile_options(/utf-8)
+endif()
+
 # find the required packages
 find_package(GLM REQUIRED)
 message(STATUS "GLM included at ${GLM_INCLUDE_DIR}")

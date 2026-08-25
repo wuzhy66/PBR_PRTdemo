@@ -17,3 +17,6 @@ test-set/*.jsonl
 src/getting_started/GIApplication/data.txt
 __pycache__/
 *.py[cod]
+
+# 本地开发用渲染输出（非 contract 产物）
+dev-captures/

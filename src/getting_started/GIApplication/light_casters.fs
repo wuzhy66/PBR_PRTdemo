@@ -50,6 +50,7 @@ void UnpackCoefficientBlock(int offset, vec4 red, vec4 green, vec4 blue)
 
 uniform samplerCube depthMap;
 uniform float far_plane;
+uniform float shadowTexelWorldScale; // 每单位距离对应的 shadow-map texel world size（90° cube face: 2/resolution）
 
 uniform bool useShadow;
 uniform bool show_directLight;
@@ -59,24 +60,45 @@ uniform vec3 probeGridMin;
 uniform vec3 probeGridMax;
 uniform vec3 probeGridSize;
 
-float ShadowCalculation(vec3 fragPos)
+// Normal-offset hard shadow：point light 无面积，几何阴影应锐利。self-shadow acne 与
+// peter-panning 的根源是固定 world bias 与 shadow-map 离散化。这里改用随距离增长的
+// texel world size 作为尺度：沿法线把采样点推离表面（消除 acne），并叠加随 grazing
+// 角增大的 slope-scaled bias（world units），既不产生固定 bias 造成的阴影脱离。
+// 单点采样会让 cast-shadow 边缘出现 shadow-map 量化造成的 stair-stepping；用固定的
+// PCF kernel 在 world 空间沿两条与视线正交的切向偏移多次采样，抗锯齿化该离散误差，
+// 不引入非物理的软阴影半径（偏移尺度与单个 texel 相当）。
+float ShadowCalculation(vec3 fragPos, vec3 N, vec3 L)
 {
-    vec3 lightPos = light.position;
-    // get vector between fragment position and light position
-    vec3 fragToLight = fragPos - lightPos;
-    // ise the fragment to light vector to sample from the depth map    
-    float closestDepth = texture(depthMap, fragToLight).r;
-    // it is currently in linear range between [0,1], let's re-transform it back to original depth value
-    closestDepth *= far_plane;
-    // now get current linear depth as the length between the fragment and light position
+    vec3 fragToLight = fragPos - light.position;
     float currentDepth = length(fragToLight);
-    // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
-    // display closestDepth as debug (to visualize depth cubemap)
-    // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
-    
-    return shadow;
+    // 该距离处一个 shadow texel 的 world 尺寸（90° 面：半高≈距离）。
+    float texelWorld = currentDepth * shadowTexelWorldScale;
+    float NdotL = max(dot(N, L), 0.0);
+    float grazing = 1.0 - NdotL;
+    // 沿法线偏移采样点，随 grazing 增大——把 lookup 方向推向表面外侧，避免自遮挡。
+    vec3 offsetPos = fragPos + N * texelWorld * (1.5 + 3.0 * grazing);
+    float bias = texelWorld * (0.75 + 2.5 * grazing);
+
+    // 构造与 fragToLight 正交的两条切向，作为 PCF kernel 的偏移基。
+    vec3 dir = normalize(offsetPos - light.position);
+    vec3 up = abs(dir.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(up, dir));
+    vec3 bitangent = cross(dir, tangent);
+    // kernel 半径约 1 个 texel 的 world 尺寸，仅抗锯齿 shadow-map 离散化，不做人为软化。
+    float radius = texelWorld * 1.25;
+
+    const int SAMPLE_COUNT = 5;
+    vec2 offsets[SAMPLE_COUNT] = vec2[SAMPLE_COUNT](
+        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
+    float shadow = 0.0;
+    for (int i = 0; i < SAMPLE_COUNT; ++i)
+    {
+        vec3 sampleVec = (offsetPos - light.position)
+            + (tangent * offsets[i].x + bitangent * offsets[i].y) * radius;
+        float closestDepth = texture(depthMap, sampleVec).r * far_plane;
+        shadow += (currentDepth - bias) > closestDepth ? 1.0 : 0.0;
+    }
+    return shadow / float(SAMPLE_COUNT);
 }
 
 float CalculateSphericalHarmonic(int l, int m, float x, float y, float z)
@@ -189,7 +211,7 @@ void main()
             vec3 V = normalize(viewPos - FragPos);
             vec3 L = normalize(light.position - FragPos);
             float distance = length(light.position - FragPos);
-            float shadow = useShadow ? ShadowCalculation(FragPos) : 0.0;
+            float shadow = useShadow ? ShadowCalculation(FragPos, N, L) : 0.0;
 
             if(rendererMode == 0)
             {

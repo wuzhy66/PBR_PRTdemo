@@ -390,16 +390,20 @@ int main(int argc, char* argv[])
 
     std::vector<glm::vec3> probePositions;
     int width=0, height=0, depth=0;
-    for (float z = -9.5f; z <= 9.5f+0.1f; z=z+(9.5f+9.5f)/6.0f)
+    // Probe 网格密度：更密的网格能更细地采样 irradiance field，恢复 cube 底部等处的
+    // near-field contact darkening（offline path tracer 会呈现的效果）。8x8 的水平细分
+    // （9x5x9=405 probes）相比原 6x6（196）明显改善近场 GI 细节，预计算成本仍在数秒内。
+    const int gridXZ = 8, gridY = 4;
+    for (float z = -9.5f; z <= 9.5f+0.1f; z=z+(9.5f+9.5f)/gridXZ)
     {
-        for (float y = 0.5f; y <= 9.5f+0.1f; y=y+(9.5f-0.5f)/3.0f) 
+        for (float y = 0.5f; y <= 9.5f+0.1f; y=y+(9.5f-0.5f)/gridY)
         {
-            for (float x = -9.5f; x <= 9.5f+0.1f; x=x+(9.5f+9.5f)/6.0f)
+            for (float x = -9.5f; x <= 9.5f+0.1f; x=x+(9.5f+9.5f)/gridXZ)
             {
                 probePositions.push_back(glm::vec3(x,y,z));
-                width++; 
+                width++;
             }
-            height++; 
+            height++;
         }
         depth++;
     }
@@ -557,8 +561,13 @@ int main(int argc, char* argv[])
         //shadow----------------------------------------------------------------------------------------------------------------------------
         // 0. create depth cubemap transformation matrices
         // -----------------------------------------------
-        float near_plane = 1.0f;
-        float far_plane = 25.0f;
+        // near/far 必须覆盖 point light 到房间内任意几何的距离。房间内壁 [-10,10]^3，
+        // 光源可位于房间任一角落，最远的对角顶点距离约 sqrt(20^2*3)≈34.6。far_plane=25
+        // 会把更远的墙面 depth clamp 到 1.0，导致远墙被误判为阴影（可见的伪暗带）。
+        // depth 在 fragment shader 中按 lightDistance/far_plane 线性写入，放大 far_plane
+        // 不损失精度；near_plane 取小值以保留贴近光源的遮挡体。
+        float near_plane = 0.05f;
+        float far_plane = 40.0f;
         glm::mat4 shadowProj = glm::perspective(glm::radians(90.0f), (float)SHADOW_WIDTH / (float)SHADOW_HEIGHT, near_plane, far_plane);
         std::vector<glm::mat4> shadowTransforms;
         shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f)));
@@ -623,6 +632,8 @@ int main(int argc, char* argv[])
         lightingShader.setMat4("view", view);
         lightingShader.setInt("useShadow", useShadow); // enable/disable shadows by pressing 'SPACE'
         lightingShader.setFloat("far_plane", far_plane);
+        // 90° cube face 在距离 d 处覆盖 2d world units，除以 texel 数得每单位距离的 texel world size。
+        lightingShader.setFloat("shadowTexelWorldScale", 2.0f / static_cast<float>(SHADOW_WIDTH));
         lightingShader.setBool("show_directLight", show_directLight);
         lightingShader.setBool("show_indirectLight", show_indirectLight);
 
@@ -708,6 +719,7 @@ int main(int argc, char* argv[])
         CubeShader.setMat4("view", view);
         CubeShader.setInt("useShadow", useShadow); // enable/disable shadows by pressing 'SPACE'
         CubeShader.setFloat("far_plane", far_plane);
+        CubeShader.setFloat("shadowTexelWorldScale", 2.0f / static_cast<float>(SHADOW_WIDTH));
         CubeShader.setBool("show_directLight", show_directLight);
         CubeShader.setBool("show_indirectLight", show_indirectLight);
 
