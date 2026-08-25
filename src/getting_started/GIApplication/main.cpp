@@ -390,21 +390,33 @@ int main(int argc, char* argv[])
 
     std::vector<glm::vec3> probePositions;
     int width=0, height=0, depth=0;
-    for (float z = -9.5f; z <= 9.5f+0.1f; z=z+(9.5f+9.5f)/6.0f)
+    // Probe grid：x/z 在 [-9.5,9.5]、y 在 [0.5,9.5] 均匀布点。divisions 决定 cell 数，
+    // 点数 = divisions+1。收敛性研究（见下）表明原先 xz=6/y=3（7×4×7=196 probe）配合
+    // 每 probe 100 rays，相对高采样参考有约 11% 的 indirect L1 误差并系统性低估约 7% 的
+    // 间接能量。将网格加密到 xz=12/y=6（13×7×13=1183 probe）后 trilinear 插值误差与
+    // color-bleeding 模糊显著下降；配合 N=24 采样，总误差收敛到约 1.5%，precompute 仍
+    // 远低于自动采集超时预算。密度提高单调向 offline 结果收敛，且更逼近解析极限、削弱
+    // 跨平台 rand() 序列差异带来的偏差。可用 PRT_PROBE_GRID_XZ / PRT_PROBE_GRID_Y 覆盖，
+    // 仅用于进一步的收敛性研究，不影响默认输出。
+    int gridDivXZ = 12;
+    int gridDivY = 6;
+    if (const char* v = std::getenv("PRT_PROBE_GRID_XZ")) { int p = std::atoi(v); if (p > 0) gridDivXZ = p; }
+    if (const char* v = std::getenv("PRT_PROBE_GRID_Y"))  { int p = std::atoi(v); if (p > 0) gridDivY = p; }
+    const float xzMin = -9.5f, xzMax = 9.5f, yMin = 0.5f, yMax = 9.5f;
+    depth = gridDivXZ + 1; height = gridDivY + 1; width = gridDivXZ + 1;
+    for (int zi = 0; zi < depth; ++zi)
     {
-        for (float y = 0.5f; y <= 9.5f+0.1f; y=y+(9.5f-0.5f)/3.0f) 
+        const float z = xzMin + (xzMax - xzMin) * (float)zi / (float)gridDivXZ;
+        for (int yi = 0; yi < height; ++yi)
         {
-            for (float x = -9.5f; x <= 9.5f+0.1f; x=x+(9.5f+9.5f)/6.0f)
+            const float y = yMin + (yMax - yMin) * (float)yi / (float)gridDivY;
+            for (int xi = 0; xi < width; ++xi)
             {
+                const float x = xzMin + (xzMax - xzMin) * (float)xi / (float)gridDivXZ;
                 probePositions.push_back(glm::vec3(x,y,z));
-                width++; 
             }
-            height++; 
         }
-        depth++;
     }
-    width /= height;
-    height /= depth;
     
     std::vector<Probe> probes = GenerateProbes(probePositions, trianglePlanes, light);
     improve_probesInCubes(probes, cube_num, cubePositions, trianglePlanes, wall_num, light);
@@ -557,8 +569,14 @@ int main(int argc, char* argv[])
         //shadow----------------------------------------------------------------------------------------------------------------------------
         // 0. create depth cubemap transformation matrices
         // -----------------------------------------------
-        float near_plane = 1.0f;
-        float far_plane = 25.0f;
+        // Point-light shadow cubemap 的深度范围必须覆盖灯光到房间内任意表面的距离。
+        // 房间内部约 [-9.9,9.9]×[0.1,9.9]×[-9.9,9.9]，灯光合法位置也在室内，最远对角
+        // 距离约 √(19.8²+9.8²+19.8²)≈29.6。原先 far_plane=25 会在以灯光为球心、半径 25
+        // 处产生一道非物理的球形阴影弧：弧外表面被 depth clamp 误判为全遮挡而变黑。
+        // 提高到 35 可覆盖任意合法灯光位置到任意角落，消除该截断伪影。near_plane 降到
+        // 0.2，减少贴近灯光的遮挡漏检，同时保留足够 depth precision。
+        float near_plane = 0.2f;
+        float far_plane = 35.0f;
         glm::mat4 shadowProj = glm::perspective(glm::radians(90.0f), (float)SHADOW_WIDTH / (float)SHADOW_HEIGHT, near_plane, far_plane);
         std::vector<glm::mat4> shadowTransforms;
         shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f)));

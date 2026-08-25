@@ -17,3 +17,6 @@ test-set/*.jsonl
 src/getting_started/GIApplication/data.txt
 __pycache__/
 *.py[cod]
+
+# Claude 本地收敛性研究与调试采集输出，不纳入版本库
+/tmp_*/
