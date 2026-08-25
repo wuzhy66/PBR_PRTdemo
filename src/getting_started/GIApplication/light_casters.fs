@@ -59,24 +59,20 @@ uniform vec3 probeGridMin;
 uniform vec3 probeGridMax;
 uniform vec3 probeGridSize;
 
-float ShadowCalculation(vec3 fragPos)
+float ShadowCalculation(vec3 fragPos, vec3 normal, vec3 lightDirection)
 {
-    vec3 lightPos = light.position;
-    // get vector between fragment position and light position
-    vec3 fragToLight = fragPos - lightPos;
+    // Cubemap depth 用 light-to-fragment direction；receiver-side bias 随入射角和距离
+    // 变化，减少 acne，同时避免固定大 bias 造成 contact shadow 泄漏。
+    vec3 fragToLight = fragPos - light.position;
     // ise the fragment to light vector to sample from the depth map    
     float closestDepth = texture(depthMap, fragToLight).r;
     // it is currently in linear range between [0,1], let's re-transform it back to original depth value
     closestDepth *= far_plane;
     // now get current linear depth as the length between the fragment and light position
     float currentDepth = length(fragToLight);
-    // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
-    // display closestDepth as debug (to visualize depth cubemap)
-    // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
-    
-    return shadow;
+    float normalOffset = max(0.0025, 0.01 * (1.0 - max(dot(normal, lightDirection), 0.0)));
+    float depthBias = max(0.0025, 0.005 * currentDepth) + normalOffset;
+    return currentDepth - depthBias > closestDepth ? 1.0 : 0.0;
 }
 
 float CalculateSphericalHarmonic(int l, int m, float x, float y, float z)
@@ -189,7 +185,7 @@ void main()
             vec3 V = normalize(viewPos - FragPos);
             vec3 L = normalize(light.position - FragPos);
             float distance = length(light.position - FragPos);
-            float shadow = useShadow ? ShadowCalculation(FragPos) : 0.0;
+            float shadow = useShadow ? ShadowCalculation(FragPos, N, L) : 0.0;
 
             if(rendererMode == 0)
             {
@@ -209,7 +205,9 @@ void main()
             {
                 vec3 H = normalize(V + L);
                 vec3 F0 = mix(vec3(dielectricF0FromIor(material.ior)), material.albedo, material.metallic);
-                vec3 radiance = light.color / (distance * distance);
+                // Point-light intensity 是 contract 定义的 radiant intensity，按 inverse-square
+                // 衰减；distance 的极小值由前面的光源位置约束保护。
+                vec3 radiance = light.color / max(distance * distance, 1.0e-6);
                 float NDF = DistributionGGX(N, H, material.roughness);
                 float G = GeometrySmith(N, V, L, material.roughness);
                 vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
@@ -257,7 +255,7 @@ void main()
         }
         //-----------------------
         vec3 sampleDir = normalize(Normal);
-        vec3 shColor=vec3(0.0);
+        vec3 shColor=vec3(0.0); // cosine-convolved irradiance SH reconstruction
         for (int l = 0; l < bands; l++)
 			for (int m = -l; m <= l; m++)
 			{
@@ -272,7 +270,9 @@ void main()
 //				shColor.b=clamp(shColor.b,0.0f,1.0f);
 			}
         // Irradiance 在物理上非负；低阶 SH truncation 产生的 ringing 不应进入 BRDF 或 tone mapping。
-        vec3 indirectIrradiance = max(shColor, vec3(0.0));
+        // SH interpolation 可能在 cell 内产生轻微 ringing；对 irradiance 做非负投影，
+        // 并使用 AO 作为 contract material 的显式乘子（当前 AO=1，不改变默认结果）。
+        vec3 indirectIrradiance = max(shColor, vec3(0.0)) * material.ao;
         if(rendererMode == 0)
         {
             indirectResult += indirectIrradiance * material.albedo / PI;

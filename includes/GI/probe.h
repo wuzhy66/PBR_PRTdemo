@@ -4,7 +4,6 @@
 #include <iostream>
 #include <algorithm>
 #include <cmath>
-#include <ctime>
 using namespace std;
 const float PI = 3.1415926535f;
 extern bool probe_useShadow;
@@ -288,7 +287,7 @@ public:
 		CalculateIrradiance();
 	}
 
-	float Random()
+	float RandomDeterministic()
 	{
 		float random = (float)(rand() % 1000) / 1000.0f;
 		return(random);
@@ -296,17 +295,14 @@ public:
 	void GenerateSampleRays(int N=10)
 	{
 		rays.clear();
-		const char* visualTest = std::getenv("PRT_VISUAL_TEST");
-		const unsigned int seed = visualTest != nullptr && visualTest[0] == '1'
-			? 1337u
-			: static_cast<unsigned int>(time(NULL));
-		srand(seed);
+		// static scene 的 Probe transport 使用固定 sample pattern，避免依赖 wall clock。
+		srand(1337u);
 		for (int i = 0; i < N; i++)
 		{
 			for (int j = 0; j < N; j++)
 			{
-				float a = (((float)i) + Random()) / (float)N;
-				float b = (((float)j) + Random()) / (float)N;
+				float a = (((float)i) + RandomDeterministic()) / (float)N;
+				float b = (((float)j) + RandomDeterministic()) / (float)N;
 				float theta = 2 * acos(sqrt(1 - a));
 				float phi = 2 * PI * b;
 				float x = sin(theta) * cos(phi);
