@@ -50,6 +50,25 @@ Surfel makeSurfel(const glm::vec3& color)
     return surfel;
 }
 
+void testDeterministicProbeSampling()
+{
+    Probe first(glm::vec3(1.0f, 2.0f, 3.0f));
+    Probe second(glm::vec3(1.0f, 2.0f, 3.0f));
+    check(first.rays.size() == 256, "默认 Probe sampling 应使用固定 256 个方向");
+    check(first.rays.size() == second.rays.size(), "相同 Probe 应生成相同 Ray 数量");
+    if (first.rays.size() != second.rays.size())
+        return;
+
+    float maximumDirectionError = 0.0f;
+    for (size_t index = 0; index < first.rays.size(); ++index)
+    {
+        maximumDirectionError = std::max(maximumDirectionError,
+            glm::length(first.rays[index].direction - second.rays[index].direction));
+    }
+    check(maximumDirectionError == 0.0f,
+        "Probe spherical-Fibonacci sampling 必须 deterministic");
+}
+
 void testConstantRadianceConvolution()
 {
     Probe probe(glm::vec3(0.0f));
@@ -202,6 +221,7 @@ void testOccludedPointLightHasNoEnergyLeak()
 
 int main()
 {
+    testDeterministicProbeSampling();
     testConstantRadianceConvolution();
     testConvolutionMixesDirections();
     testSH3ProjectionKeepsQuadraticBand();

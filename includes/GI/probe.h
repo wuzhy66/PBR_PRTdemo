@@ -4,7 +4,6 @@
 #include <iostream>
 #include <algorithm>
 #include <cmath>
-#include <ctime>
 using namespace std;
 const float PI = 3.1415926535f;
 extern bool probe_useShadow;
@@ -55,12 +54,14 @@ float GeometrySmith(glm::vec3 N, glm::vec3 V, glm::vec3 L, float roughness)
 // ----------------------------------------------------------------------------
 glm::vec3 fresnelSchlick(float cosTheta, glm::vec3 F0)
 {
-	return F0 + (1.0f - F0) * pow(1.0f - cosTheta, 5.0f);
+	const float clampedCosTheta = std::max(0.0f, std::min(1.0f, cosTheta));
+	return F0 + (1.0f - F0) * pow(1.0f - clampedCosTheta, 5.0f);
 }
 // ----------------------------------------------------------------------------
 glm::vec3 fresnelSchlickRoughness(float cosTheta, glm::vec3 F0, float roughness)
 {
-	return F0 + (max(glm::vec3(1.0 - roughness), F0) - F0) * pow(1.0f - cosTheta, 5.0f);
+	const float clampedCosTheta = std::max(0.0f, std::min(1.0f, cosTheta));
+	return F0 + (max(glm::vec3(1.0 - roughness), F0) - F0) * pow(1.0f - clampedCosTheta, 5.0f);
 }
 // ----------------------------------------------------------------------------
 class Material {
@@ -288,34 +289,28 @@ public:
 		CalculateIrradiance();
 	}
 
-	float Random()
-	{
-		float random = (float)(rand() % 1000) / 1000.0f;
-		return(random);
-	}
-	void GenerateSampleRays(int N=10)
+	void GenerateSampleRays(int sampleCount = 256)
 	{
 		rays.clear();
-		const char* visualTest = std::getenv("PRT_VISUAL_TEST");
-		const unsigned int seed = visualTest != nullptr && visualTest[0] == '1'
-			? 1337u
-			: static_cast<unsigned int>(time(NULL));
-		srand(seed);
-		for (int i = 0; i < N; i++)
+		if (sampleCount <= 0)
+			return;
+
+		// Spherical Fibonacci sampling 在整个 sphere 上提供 deterministic、低 discrepancy
+		// 的方向分布；不读取 wall clock 或 global rand state，保证每次 Probe generation
+		// 在 automation 和 dynamic-light 更新中完全可复现。
+		const float goldenAngle = PI * (3.0f - sqrt(5.0f));
+		rays.reserve(static_cast<size_t>(sampleCount));
+		for (int index = 0; index < sampleCount; ++index)
 		{
-			for (int j = 0; j < N; j++)
-			{
-				float a = (((float)i) + Random()) / (float)N;
-				float b = (((float)j) + Random()) / (float)N;
-				float theta = 2 * acos(sqrt(1 - a));
-				float phi = 2 * PI * b;
-				float x = sin(theta) * cos(phi);
-				float y = sin(theta) * sin(phi);
-				float z = cos(theta);
-				glm::vec3 dir = glm::vec3(x, y, z);
-				Ray ray(position, dir, theta, phi);
-				rays.push_back(ray);
-			}
+			const float normalizedIndex = (static_cast<float>(index) + 0.5f)
+				/ static_cast<float>(sampleCount);
+			const float z = 1.0f - 2.0f * normalizedIndex;
+			const float radius = sqrt(max(0.0f, 1.0f - z * z));
+			const float phi = goldenAngle * static_cast<float>(index);
+			const glm::vec3 direction(
+				radius * cos(phi), radius * sin(phi), z);
+			const float theta = acos(std::max(-1.0f, std::min(1.0f, z)));
+			rays.emplace_back(position, direction, theta, phi);
 		}
 	};
 	

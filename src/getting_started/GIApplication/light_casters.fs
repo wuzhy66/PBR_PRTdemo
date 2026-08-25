@@ -71,8 +71,11 @@ float ShadowCalculation(vec3 fragPos)
     // now get current linear depth as the length between the fragment and light position
     float currentDepth = length(fragToLight);
     // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
+    // Depth is stored as a linear distance normalized by far_plane. Keep the bias
+    // in world units and scale it into the same normalized domain; a fixed 0.05
+    // normalized bias would incorrectly erase nearby shadows when far_plane grows.
+    float bias = 0.02;
+    float shadow = currentDepth - bias > closestDepth ? 1.0 : 0.0;
     // display closestDepth as debug (to visualize depth cubemap)
     // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
     
@@ -164,7 +167,8 @@ float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
 // ----------------------------------------------------------------------------
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
 {
-    return F0 + (1.0 - F0) * pow(1.0 - cosTheta, 5.0);
+    float clampedCosTheta = clamp(cosTheta, 0.0, 1.0);
+    return F0 + (1.0 - F0) * pow(1.0 - clampedCosTheta, 5.0);
 }
 
 float dielectricF0FromIor(float ior)
