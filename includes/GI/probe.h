@@ -293,7 +293,7 @@ public:
 		float random = (float)(rand() % 1000) / 1000.0f;
 		return(random);
 	}
-	void GenerateSampleRays(int N=10)
+	void GenerateSampleRays(int N=16)
 	{
 		rays.clear();
 		const char* visualTest = std::getenv("PRT_VISUAL_TEST");
@@ -756,22 +756,36 @@ int probe_is_inCube(Probe& probe, int cube_num, glm::vec3 cubePositions[], float
 }
 void improve_probesInCubes(std::vector<Probe>& probes, int cube_num, glm::vec3 cubePositions[], std::vector<TrianglePlane>& trianglePlanes, int wall_num, Light& light)
 {
+	// 探针网格是稀疏的均匀 3D 采样，且 fragment 用 trilinear 插值取 irradiance 场。
+	// 当一个 probe 落在实心立方体内部时，该体积的物理 irradiance 实际约为 0（光无法
+	// 一次 bounce 进入闭合 solid）。但网格插值会把"内部 probe"的值带到立方体的外表面
+	// fragment 上——外表面本身正视房间、其正确的 indirect irradiance 应接近外部开阔场。
+	// 因此内部 probe 若是暗值，会错误地压暗立方体外表面；若是"穿透所见"的值则仍然偏暗
+	// 且语义错误。物理上正确的做法是：让落在 solid 内部的 probe 继承最近外部 probe 的
+	// irradiance 场（外表面在房屋中极简被自身遮挡，其值就是外部场），使插值跨过立方体
+	// 边界时外表面保持正确的外部光照，而不是被内部遮挡错误拉低。
 	for (int i = 0; i < probes.size(); i++)
 	{
 		int id = probe_is_inCube(probes[i], cube_num, cubePositions, 2.0f);
-		if (id != -1)
+		if (id == -1)
+			continue;
+		// 找最近的非 solid 内部 probe 位置，全局复制其完整探针（已用全场景正确计算）。
+		int best = -1;
+		float bestDist = 1e30f;
+		for (int j = 0; j < probes.size(); j++)
 		{
-			std::vector<TrianglePlane> trianglePlanes_tmp;
-			for (int j = 0; j < trianglePlanes.size(); j++)
-			{
-				if (!(j >= (12 * wall_num + id * 12) && j < (12 * wall_num + (id + 1) * 12)))
-				{
-					trianglePlanes_tmp.push_back(trianglePlanes[j]);
-				}
-			}
-			/*trianglePlanes_tmp=GetTrianglePlanes(wall_num, wallVertices, wall_material_objectColor, wallPositions, wallAngle, wallAxis,
-				0, cubeVertices, cube_material_objectColor, cubePositions);*/
-			probes[i] = Probe(probes[i].position, trianglePlanes_tmp, light);
+			if (j == i)
+				continue;
+			// 只复制同样位于外部开阔场中的 probe（其自身也不在任一 cube 内）。
+			if (probe_is_inCube(probes[j], cube_num, cubePositions, 2.0f) != -1)
+				continue;
+			float d = glm::length(probes[j].position - probes[i].position);
+			if (d < bestDist) { bestDist = d; best = j; }
 		}
+		if (best == -1)
+			continue;
+		glm::vec3 keepPos = probes[i].position;
+		probes[i] = probes[best];
+		probes[i].position = keepPos;
 	}
 }

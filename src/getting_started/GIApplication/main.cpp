@@ -557,8 +557,12 @@ int main(int argc, char* argv[])
         //shadow----------------------------------------------------------------------------------------------------------------------------
         // 0. create depth cubemap transformation matrices
         // -----------------------------------------------
-        float near_plane = 1.0f;
-        float far_plane = 25.0f;
+        // Room interior 对角线约 29.7 m；far_plane 必须覆盖整个房间，否则远离光源的
+        // 表面会因超出 shadow cubemap 范围而错误地漏光（无阴影）。保留足够余量避免
+        // 光源位于角落时远端表面丢失阴影。near_plane 取小值，避免贴近光源的表面被
+        // 近裁切造成阴影缺陷。
+        float near_plane = 0.1f;
+        float far_plane = 36.0f;
         glm::mat4 shadowProj = glm::perspective(glm::radians(90.0f), (float)SHADOW_WIDTH / (float)SHADOW_HEIGHT, near_plane, far_plane);
         std::vector<glm::mat4> shadowTransforms;
         shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f)));

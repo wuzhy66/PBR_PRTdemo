@@ -64,18 +64,21 @@ float ShadowCalculation(vec3 fragPos)
     vec3 lightPos = light.position;
     // get vector between fragment position and light position
     vec3 fragToLight = fragPos - lightPos;
-    // ise the fragment to light vector to sample from the depth map    
-    float closestDepth = texture(depthMap, fragToLight).r;
-    // it is currently in linear range between [0,1], let's re-transform it back to original depth value
-    closestDepth *= far_plane;
-    // now get current linear depth as the length between the fragment and light position
     float currentDepth = length(fragToLight);
+    if (currentDepth < 1.0e-6) return 0.0;
+    // ise the fragment to light vector to sample from the depth map
+    float closestDepth = texture(depthMap, fragToLight).r * far_plane;
+    // now get current linear depth as the length between the fragment and light position
     // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
-    // display closestDepth as debug (to visualize depth cubemap)
-    // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
-    
+    // Depth-sample bias 补偿 cubemap 离散化与自遮挡；在掠射角（光线与表面法线接近
+    // 垂直）时自遮挡最严重，需要更大的 bias 才能避免 shadow acne。同时保留一个最小
+    // 基础 bias 防止近处表面因数值抖动而闪烁。far_plane 越大，同一距离下深度量化越
+    // 粗，bias 需要相应放大。
+    float nDotL = max(dot(normalize(fragToLight), Normal), 0.0);
+    float normalBias = max(0.05, 0.07 * (1.0 - nDotL));
+    float bias = normalBias * max(1.0, far_plane / 30.0);
+    float shadow = currentDepth - bias > closestDepth ? 1.0 : 0.0;
+
     return shadow;
 }
 
