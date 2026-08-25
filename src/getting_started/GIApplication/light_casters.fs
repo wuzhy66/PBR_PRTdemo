@@ -59,23 +59,19 @@ uniform vec3 probeGridMin;
 uniform vec3 probeGridMax;
 uniform vec3 probeGridSize;
 
-float ShadowCalculation(vec3 fragPos)
+float ShadowCalculation(vec3 fragPos, vec3 normal)
 {
-    vec3 lightPos = light.position;
     // get vector between fragment position and light position
-    vec3 fragToLight = fragPos - lightPos;
-    // ise the fragment to light vector to sample from the depth map    
-    float closestDepth = texture(depthMap, fragToLight).r;
-    // it is currently in linear range between [0,1], let's re-transform it back to original depth value
-    closestDepth *= far_plane;
-    // now get current linear depth as the length between the fragment and light position
+    vec3 fragToLight = fragPos - light.position;
+    // depth cubemap 存的是 linear distance / far_plane，这里还原回 world-unit distance
+    float closestDepth = texture(depthMap, fragToLight).r * far_plane;
     float currentDepth = length(fragToLight);
-    // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
-    // display closestDepth as debug (to visualize depth cubemap)
-    // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
-    
+    // 固定 0.05 的 world-unit bias 相对 2048 shadow texel（约 0.004~0.012 unit）过大，
+    // 会造成明显 peter-panning 与 light leak。改用 slope-scaled bias：表面越 grazing 越需要
+    // 抬升，垂直入射时用 ~1 texel 的最小 bias。
+    vec3 lightDir = -fragToLight / currentDepth; // fragment -> light 的单位方向
+    float bias = max(0.015 * (1.0 - dot(normal, lightDir)), 0.003);
+    float shadow = currentDepth - bias > closestDepth ? 1.0 : 0.0;
     return shadow;
 }
 
@@ -189,7 +185,7 @@ void main()
             vec3 V = normalize(viewPos - FragPos);
             vec3 L = normalize(light.position - FragPos);
             float distance = length(light.position - FragPos);
-            float shadow = useShadow ? ShadowCalculation(FragPos) : 0.0;
+            float shadow = useShadow ? ShadowCalculation(FragPos, N) : 0.0;
 
             if(rendererMode == 0)
             {

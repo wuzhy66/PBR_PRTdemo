@@ -293,7 +293,7 @@ public:
 		float random = (float)(rand() % 1000) / 1000.0f;
 		return(random);
 	}
-	void GenerateSampleRays(int N=10)
+	void GenerateSampleRays(int N=20)
 	{
 		rays.clear();
 		const char* visualTest = std::getenv("PRT_VISUAL_TEST");

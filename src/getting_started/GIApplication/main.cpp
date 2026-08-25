@@ -153,13 +153,23 @@ int main(int argc, char* argv[])
 
     // build and compile our shader zprogram
     // ------------------------------------
-    // Shader ourShader("camera.vs", "camera.fs"); 
-    Shader lightingShader("light_casters.vs", "light_casters.fs");
-    Shader CubeShader("light_casters.vs", "light_casters.fs");
-    Shader lightSourceShader("light_source.vs", "light_source.fs");
-    Shader probeShader("probe.vs", "probe.fs"); 
-    Shader simpleDepthShader("point_shadows_depth.vs", "point_shadows_depth.fs", "point_shadows_depth.gs"); 
-    Shader ssaaResolveShader("ssaa_resolve.vs", "ssaa_resolve.fs");
+    // Shader ourShader("camera.vs", "camera.fs");
+    // Shader 是 repository 内的 runtime asset。通过 FileSystem::getPath 以绝对
+    // source 目录解析，避免依赖 launch 时的工作目录（ABI 从 repository root 启动）。
+    const std::string shaderDir = "src/getting_started/GIApplication/";
+    Shader lightingShader(FileSystem::getPath(shaderDir + "light_casters.vs").c_str(),
+        FileSystem::getPath(shaderDir + "light_casters.fs").c_str());
+    Shader CubeShader(FileSystem::getPath(shaderDir + "light_casters.vs").c_str(),
+        FileSystem::getPath(shaderDir + "light_casters.fs").c_str());
+    Shader lightSourceShader(FileSystem::getPath(shaderDir + "light_source.vs").c_str(),
+        FileSystem::getPath(shaderDir + "light_source.fs").c_str());
+    Shader probeShader(FileSystem::getPath(shaderDir + "probe.vs").c_str(),
+        FileSystem::getPath(shaderDir + "probe.fs").c_str());
+    Shader simpleDepthShader(FileSystem::getPath(shaderDir + "point_shadows_depth.vs").c_str(),
+        FileSystem::getPath(shaderDir + "point_shadows_depth.fs").c_str(),
+        FileSystem::getPath(shaderDir + "point_shadows_depth.gs").c_str());
+    Shader ssaaResolveShader(FileSystem::getPath(shaderDir + "ssaa_resolve.vs").c_str(),
+        FileSystem::getPath(shaderDir + "ssaa_resolve.fs").c_str());
     PrtGlDebug::labelObject(GL_PROGRAM, lightingShader.ID, "PBR + PRT GI / Walls Program");
     PrtGlDebug::labelObject(GL_PROGRAM, CubeShader.ID, "PBR + PRT GI / Cubes Program");
     PrtGlDebug::labelObject(GL_PROGRAM, lightSourceShader.ID, "Light Sphere Visualization Program");
@@ -390,16 +400,19 @@ int main(int argc, char* argv[])
 
     std::vector<glm::vec3> probePositions;
     int width=0, height=0, depth=0;
-    for (float z = -9.5f; z <= 9.5f+0.1f; z=z+(9.5f+9.5f)/6.0f)
+    // 更密的 probe grid 能更准确地插值出靠近 cube/墙角的空间变化 GI（color bleeding 与
+    // 局部遮挡），减少远处 trilinear 插值造成的 blur。x/z 用 11×11、y 用 7 层，
+    // 在 cube 高度带（y≈0.5~3.5）附近额外加密，代价是启动期 CPU 计算量增大。
+    for (float z = -9.5f; z <= 9.5f+0.1f; z=z+(9.5f+9.5f)/10.0f)
     {
-        for (float y = 0.5f; y <= 9.5f+0.1f; y=y+(9.5f-0.5f)/3.0f) 
+        for (float y = 0.5f; y <= 9.5f+0.1f; y=y+(9.5f-0.5f)/6.0f)
         {
-            for (float x = -9.5f; x <= 9.5f+0.1f; x=x+(9.5f+9.5f)/6.0f)
+            for (float x = -9.5f; x <= 9.5f+0.1f; x=x+(9.5f+9.5f)/10.0f)
             {
                 probePositions.push_back(glm::vec3(x,y,z));
-                width++; 
+                width++;
             }
-            height++; 
+            height++;
         }
         depth++;
     }
