@@ -416,7 +416,7 @@ int main(int argc, char* argv[])
     std::vector<glm::vec3*> all_coeffs; 
     for (auto& probe : probes)
     {
-        glm::vec3* coeffs = ProjectIrradianceFunctionSH(probe, bands);
+        glm::vec3* coeffs = ProjectIrradianceConvolvedSH(probe, bands);
         all_coeffs.push_back(coeffs);
     }
 
@@ -557,7 +557,8 @@ int main(int argc, char* argv[])
         //shadow----------------------------------------------------------------------------------------------------------------------------
         // 0. create depth cubemap transformation matrices
         // -----------------------------------------------
-        float near_plane = 1.0f;
+        // 覆盖 contract 合法 light position 的近距离，同时保持 shadow depth 的线性距离编码。
+        float near_plane = 0.05f;
         float far_plane = 25.0f;
         glm::mat4 shadowProj = glm::perspective(glm::radians(90.0f), (float)SHADOW_WIDTH / (float)SHADOW_HEIGHT, near_plane, far_plane);
         std::vector<glm::mat4> shadowTransforms;
@@ -659,8 +660,7 @@ int main(int argc, char* argv[])
                 {
                     probe.surfels[i].SetColor(light, trianglePlanes);
                 }
-                probe.CalculateIrradiance();//
-                glm::vec3* coeffs = ProjectIrradianceFunctionSH(probe, bands);
+                glm::vec3* coeffs = ProjectIrradianceConvolvedSH(probe, bands);
                 //glm::vec3* coeffs = ProjectRadianceFunctionSH(probe, bands);
                 all_coeffs.push_back(coeffs);
             }
@@ -684,8 +684,7 @@ int main(int argc, char* argv[])
                 {
                     probes[probe_compute_offset].surfels[i].SetColor(light, trianglePlanes);
                 }
-                probes[probe_compute_offset].CalculateIrradiance();//
-                glm::vec3* coeffs = ProjectIrradianceFunctionSH(probes[probe_compute_offset], bands);
+                glm::vec3* coeffs = ProjectIrradianceConvolvedSH(probes[probe_compute_offset], bands);
                 //glm::vec3* coeffs = ProjectRadianceFunctionSH(probes[probe_compute_offset], bands);
                 //all_coeffs.push_back(coeffs);
                 partial_coeffs.push_back(coeffs);
@@ -1623,7 +1622,8 @@ void generateDepthMap(unsigned int& depthMapFBO, unsigned int& depthCubemap, con
     glGenTextures(1, &depthCubemap);
     glBindTexture(GL_TEXTURE_CUBE_MAP, depthCubemap);
     for (unsigned int i = 0; i < 6; ++i)
-        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_DEPTH_COMPONENT, SHADOW_WIDTH, SHADOW_HEIGHT, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_DEPTH_COMPONENT32F,
+            SHADOW_WIDTH, SHADOW_HEIGHT, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);

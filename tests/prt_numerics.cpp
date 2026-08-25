@@ -102,6 +102,30 @@ void testSH3ProjectionKeepsQuadraticBand()
     delete[] coefficients;
 }
 
+void testAnalyticLambertianConvolution()
+{
+    Probe probe(glm::vec3(0.0f));
+    setFibonacciRays(probe, 32);
+    probe.surfels.clear();
+    probe.surfelRayIndices.clear();
+    for (size_t rayIndex = 0; rayIndex < probe.rays.size(); ++rayIndex)
+    {
+        Surfel surfel;
+        surfel.color = glm::vec3(1.0f, 0.5f, 0.25f);
+        probe.surfels.push_back(surfel);
+        probe.surfelRayIndices.push_back(rayIndex);
+    }
+
+    glm::vec3* coefficients = ProjectIrradianceConvolvedSH(probe, 3);
+    const float constantBasis = 0.5f * std::sqrt(1.0f / PI);
+    const glm::vec3 reconstructed = coefficients[0] * constantBasis;
+    check(glm::length(reconstructed - glm::vec3(PI, 0.5f * PI, 0.25f * PI)) < 0.02f,
+        "analytic Lambertian convolution 对 constant radiance 应得到 PI * radiance");
+    check(glm::length(coefficients[7]) < 0.2f,
+        "constant radiance 的 l=2 coefficient 应接近零");
+    delete[] coefficients;
+}
+
 void testDielectricF0UsesIor()
 {
     check(std::fabs(dielectricF0FromIor(1.5f) - 0.04f) < 1.0e-6f,
@@ -205,6 +229,7 @@ int main()
     testConstantRadianceConvolution();
     testConvolutionMixesDirections();
     testSH3ProjectionKeepsQuadraticBand();
+    testAnalyticLambertianConvolution();
     testDielectricF0UsesIor();
     testCompactedSurfelKeepsRayMapping();
     testOccludedPointLightHasNoEnergyLeak();

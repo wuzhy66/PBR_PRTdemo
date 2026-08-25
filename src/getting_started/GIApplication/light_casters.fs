@@ -62,21 +62,17 @@ uniform vec3 probeGridSize;
 float ShadowCalculation(vec3 fragPos)
 {
     vec3 lightPos = light.position;
-    // get vector between fragment position and light position
+    // Point shadow cubemap stores linear world-space distance normalized by far_plane.
     vec3 fragToLight = fragPos - lightPos;
-    // ise the fragment to light vector to sample from the depth map    
-    float closestDepth = texture(depthMap, fragToLight).r;
-    // it is currently in linear range between [0,1], let's re-transform it back to original depth value
-    closestDepth *= far_plane;
-    // now get current linear depth as the length between the fragment and light position
+    float closestDepth = texture(depthMap, fragToLight).r * far_plane;
     float currentDepth = length(fragToLight);
-    // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
-    // display closestDepth as debug (to visualize depth cubemap)
-    // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
-    
-    return shadow;
+
+    // Small normal-aware receiver bias removes rasterization self-shadowing without the
+    // large constant offset that visibly detaches contact shadows from the receiver.
+    vec3 toLight = normalize(lightPos - fragPos);
+    float normalAlignment = max(dot(normalize(Normal), toLight), 0.0);
+    float bias = max(0.0008, 0.0035 * (1.0 - normalAlignment));
+    return currentDepth - bias > closestDepth ? 1.0 : 0.0;
 }
 
 float CalculateSphericalHarmonic(int l, int m, float x, float y, float z)
@@ -186,9 +182,11 @@ void main()
   	    if(show_directLight)
         {
             vec3 N = normalize(Normal);
+            vec3 toLight = light.position - FragPos;
+            float distance = length(toLight);
+            float safeDistance = max(distance, 0.0001);
             vec3 V = normalize(viewPos - FragPos);
-            vec3 L = normalize(light.position - FragPos);
-            float distance = length(light.position - FragPos);
+            vec3 L = toLight / safeDistance;
             float shadow = useShadow ? ShadowCalculation(FragPos) : 0.0;
 
             if(rendererMode == 0)
@@ -209,7 +207,7 @@ void main()
             {
                 vec3 H = normalize(V + L);
                 vec3 F0 = mix(vec3(dielectricF0FromIor(material.ior)), material.albedo, material.metallic);
-                vec3 radiance = light.color / (distance * distance);
+                vec3 radiance = light.color / (safeDistance * safeDistance);
                 float NDF = DistributionGGX(N, H, material.roughness);
                 float G = GeometrySmith(N, V, L, material.roughness);
                 vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);

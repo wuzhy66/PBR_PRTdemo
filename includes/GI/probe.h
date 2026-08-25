@@ -4,7 +4,7 @@
 #include <iostream>
 #include <algorithm>
 #include <cmath>
-#include <ctime>
+#include <cstdint>
 using namespace std;
 const float PI = 3.1415926535f;
 extern bool probe_useShadow;
@@ -288,34 +288,30 @@ public:
 		CalculateIrradiance();
 	}
 
-	float Random()
-	{
-		float random = (float)(rand() % 1000) / 1000.0f;
-		return(random);
-	}
 	void GenerateSampleRays(int N=10)
 	{
 		rays.clear();
-		const char* visualTest = std::getenv("PRT_VISUAL_TEST");
-		const unsigned int seed = visualTest != nullptr && visualTest[0] == '1'
-			? 1337u
-			: static_cast<unsigned int>(time(NULL));
-		srand(seed);
-		for (int i = 0; i < N; i++)
+		const int sampleCount = N * N;
+		if (sampleCount <= 0)
+			return;
+
+		// Deterministic spherical Fibonacci sequence：每个 probe 使用稳定的 phase，
+		// 避免 rand()/wall clock 造成跨运行不一致，也避免所有 probe 共享完全相同的样本纹理。
+		const std::uint32_t seed = static_cast<std::uint32_t>(
+			std::abs(static_cast<int>(std::floor(position.x * 17.0f))) * 73856093u
+			^ std::abs(static_cast<int>(std::floor(position.y * 31.0f))) * 19349663u
+			^ std::abs(static_cast<int>(std::floor(position.z * 47.0f))) * 83492791u);
+		const float phase = static_cast<float>(seed % 100000u) / 100000.0f;
+		const float goldenAngle = PI * (3.0f - std::sqrt(5.0f));
+		for (int sample = 0; sample < sampleCount; ++sample)
 		{
-			for (int j = 0; j < N; j++)
-			{
-				float a = (((float)i) + Random()) / (float)N;
-				float b = (((float)j) + Random()) / (float)N;
-				float theta = 2 * acos(sqrt(1 - a));
-				float phi = 2 * PI * b;
-				float x = sin(theta) * cos(phi);
-				float y = sin(theta) * sin(phi);
-				float z = cos(theta);
-				glm::vec3 dir = glm::vec3(x, y, z);
-				Ray ray(position, dir, theta, phi);
-				rays.push_back(ray);
-			}
+			const float u = (static_cast<float>(sample) + 0.5f) / static_cast<float>(sampleCount);
+			const float z = 1.0f - 2.0f * u;
+			const float radius = std::sqrt(std::max(0.0f, 1.0f - z * z));
+			const float phi = goldenAngle * static_cast<float>(sample) + phase * 2.0f * PI;
+			const glm::vec3 dir(radius * std::cos(phi), radius * std::sin(phi), z);
+			const float theta = std::acos(glm::clamp(z, -1.0f, 1.0f));
+			rays.push_back(Ray(position, dir, theta, phi));
 		}
 	};
 	
@@ -712,6 +708,32 @@ glm::vec3* ProjectRadianceFunctionSH(Probe& probe, int bands)
 	}
 	return coeffs;
 }
+
+// 直接对 incoming radiance 做 SH 投影，再应用 Lambertian cosine convolution。
+// 对 real SH，cosine kernel 的 band factors 为 A0=PI、A1=2PI/3、A2=PI/4；
+// l>=3 的理想 Lambertian convolution 为 0，因此避免 irradiance 的二次 Monte Carlo 投影噪声。
+glm::vec3* ProjectIrradianceConvolvedSH(Probe& probe, int bands)
+{
+	glm::vec3* coeffs = ProjectRadianceFunctionSH(probe, bands);
+	for (int l = 0; l < bands; ++l)
+	{
+		float convolutionFactor = 0.0f;
+		if (l == 0)
+			convolutionFactor = PI;
+		else if (l == 1)
+			convolutionFactor = 2.0f * PI / 3.0f;
+		else if (l == 2)
+			convolutionFactor = PI / 4.0f;
+
+		for (int m = -l; m <= l; ++m)
+		{
+			const int coefficientIndex = l * (l + 1) + m;
+			coeffs[coefficientIndex] *= convolutionFactor;
+		}
+	}
+	return coeffs;
+}
+
 glm::vec3* ProjectIrradianceFunctionSH(Probe& probe, int bands)
 {
 	glm::vec3* coeffs = new glm::vec3[bands * bands];
