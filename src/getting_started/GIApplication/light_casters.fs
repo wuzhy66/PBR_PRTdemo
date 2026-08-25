@@ -71,8 +71,13 @@ float ShadowCalculation(vec3 fragPos)
     // now get current linear depth as the length between the fragment and light position
     float currentDepth = length(fragToLight);
     // test for shadows
-    float bias = 0.05; // we use a much larger bias since depth is now in [near_plane, far_plane] range
-    float shadow = currentDepth -  bias > closestDepth ? 1.0 : 0.0;        
+    // Depth cubemap 存储 normalized linear distance；bias 随观察角度增加，
+    // 只补偿 raster depth quantization，避免固定大 bias 泄漏遮挡能量。
+    vec3 N = normalize(Normal);
+    vec3 L = normalize(light.position - fragPos);
+    float normalOffset = max(0.0, 1.0 - dot(N, L));
+    float bias = max(0.0025, 0.01 * normalOffset);
+    float shadow = currentDepth - bias > closestDepth ? 1.0 : 0.0;        
     // display closestDepth as debug (to visualize depth cubemap)
     // FragColor = vec4(vec3(closestDepth / far_plane), 1.0);    
     
@@ -186,7 +191,9 @@ void main()
   	    if(show_directLight)
         {
             vec3 N = normalize(Normal);
-            vec3 V = normalize(viewPos - FragPos);
+            vec3 viewVector = viewPos - FragPos;
+            vec3 V = dot(viewVector, viewVector) > 1.0e-12
+                ? normalize(viewVector) : N;
             vec3 L = normalize(light.position - FragPos);
             float distance = length(light.position - FragPos);
             float shadow = useShadow ? ShadowCalculation(FragPos) : 0.0;
@@ -207,7 +214,9 @@ void main()
             }
             else
             {
-                vec3 H = normalize(V + L);
+                vec3 halfVector = V + L;
+                vec3 H = dot(halfVector, halfVector) > 1.0e-12
+                    ? normalize(halfVector) : N;
                 vec3 F0 = mix(vec3(dielectricF0FromIor(material.ior)), material.albedo, material.metallic);
                 vec3 radiance = light.color / (distance * distance);
                 float NDF = DistributionGGX(N, H, material.roughness);

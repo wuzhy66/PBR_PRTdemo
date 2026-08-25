@@ -49,6 +49,7 @@ void renderSphere();
 void renderCube();
 bool configureVisualTestMode(GLFWwindow* window, bool strictAutomationContract);
 void setRendererUniforms(Shader& shader);
+float shadowFarPlaneForLight(const glm::vec3& lightPosition);
 void requestTestCaseCapture();
 void captureTestCaseState();
 PrtRealtimeCapture::State currentCaptureState();
@@ -557,8 +558,8 @@ int main(int argc, char* argv[])
         //shadow----------------------------------------------------------------------------------------------------------------------------
         // 0. create depth cubemap transformation matrices
         // -----------------------------------------------
-        float near_plane = 1.0f;
-        float far_plane = 25.0f;
+        const float near_plane = 0.1f;
+        const float far_plane = shadowFarPlaneForLight(lightPos);
         glm::mat4 shadowProj = glm::perspective(glm::radians(90.0f), (float)SHADOW_WIDTH / (float)SHADOW_HEIGHT, near_plane, far_plane);
         std::vector<glm::mat4> shadowTransforms;
         shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, -1.0f, 0.0f)));
@@ -1091,6 +1092,19 @@ void setRendererUniforms(Shader& shader)
     shader.setFloat("material.ao", generalMaterial.ao);
     shader.setFloat("material.shininess", generalMaterial.shininess);
     shader.setFloat("material.ior", generalMaterial.ior);
+}
+
+float shadowFarPlaneForLight(const glm::vec3& lightPosition)
+{
+    // Contract scene 的最远 corner 距离约为 27.4；留出极小 margin，
+    // 让 point light 移动到 room 内任意位置时 shadow cubemap 仍覆盖完整 scene。
+    static const glm::vec3 sceneMinimum(-10.0f, -10.0f, -10.0f);
+    static const glm::vec3 sceneMaximum(10.0f, 10.0f, 10.0f);
+    const glm::vec3 farthestCorner(
+        std::max(std::fabs(lightPosition.x - sceneMinimum.x), std::fabs(lightPosition.x - sceneMaximum.x)),
+        std::max(std::fabs(lightPosition.y - sceneMinimum.y), std::fabs(lightPosition.y - sceneMaximum.y)),
+        std::max(std::fabs(lightPosition.z - sceneMinimum.z), std::fabs(lightPosition.z - sceneMaximum.z)));
+    return std::max(30.0f, glm::length(farthestCorner) + 0.25f);
 }
 
 GLFWwindow* demoInit()
